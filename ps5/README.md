@@ -309,7 +309,7 @@ and exit 0 (see [Updates](#updates)); by anything else, exits 1.
   checked as `quit {"if_idle": true}` checks it (within 1 s) and released before the download (the new copy's `if_idle` needs it), one at a time
   (an `AtomicBool`). It never stops this server itself. elfldr can't follow GitHub's 302 to its asset host
   (`Error reading HTTP payload`), so it is never handed a URL (no `?uri=`): the server
-  downloads `https://github.com/quer3q/ps5-dump-forge/releases/download/v<v>/ps5-dump-forge-<v>-ps5.elf` itself
+  downloads `https://github.com/Vov4k957/ps5-dump-forge/releases/download/v<v>/ps5-dump-forge-<v>-ps5.elf` itself
   (`ureq` + rustls, webpki roots, redirects followed, 50 s; `200` and a Content-Length of at most 64 MiB
   required, the body exactly that long and starting with the ELF magic). It holds it in memory when that much
   can be reserved; else it first replaces the self copy `/data/dumpforge/ps5-dump-forge.elf` (a temporary

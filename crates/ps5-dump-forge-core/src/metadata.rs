@@ -507,7 +507,6 @@ fn summary(list: &[Change]) -> String {
 /// A build's `restore_metadata`: `source` with Sony's metadata served from memory (progress under `scan`); anything but a cancel is a warning and the build goes on.
 pub(crate) fn overlay(
     mut source: Box<dyn SourceTree>,
-    pkg: bool,
     ctx: &Ctx,
 ) -> anyhow::Result<Box<dyn SourceTree>> {
     let list = match changes(source.as_mut(), &MetadataRecovery::default(), ctx, "scan") {
@@ -531,33 +530,38 @@ pub(crate) fn overlay(
         "metadata: the output gets Sony's {}",
         summary(&list)
     ));
-    if pkg && list.iter().any(|c| c.path.contains("/playgo-")) {
-        ctx.log(
-            "metadata: a .pkg writes PlayGo tables of its own; it takes the languages of Sony's \
-             playgo-chunk.dat",
-        );
+    Ok(overlay_files(
+        source,
+        list.into_iter().map(|c| (c.path, c.bytes)).collect(),
+    ))
+}
+
+/// Replace small metadata files in memory, keeping a solid archive's source order.
+pub(crate) fn overlay_files(
+    source: Box<dyn SourceTree>,
+    mut replacements: std::collections::HashMap<String, Vec<u8>>,
+) -> Box<dyn SourceTree> {
+    if replacements.is_empty() {
+        return source;
     }
-    // The source's order kept (an archive is read in it): an added file goes last.
     let mut files = source.files().to_vec();
-    let empty_dirs = source.empty_dirs().to_vec();
-    let mut generated = std::collections::HashMap::new();
-    for c in list {
-        let size = c.bytes.len() as u64;
-        match files.iter_mut().find(|f| f.path == c.path) {
-            Some(f) => f.size = size,
-            None => files.push(ps5upload_fpkg::source::SourceFile {
-                path: c.path.clone(),
-                size,
-            }),
+    let mut generated = std::collections::HashMap::with_capacity(replacements.len());
+    for file in &mut files {
+        if let Some(bytes) = replacements.remove(&file.path) {
+            file.size = bytes.len() as u64;
+            generated.insert(file.path.clone(), std::borrow::Cow::Owned(bytes));
         }
-        generated.insert(c.path, std::borrow::Cow::Owned(c.bytes));
     }
-    Ok(Box::new(crate::lz4::Overlay {
-        inner: source,
-        files,
-        empty_dirs,
-        generated,
-    }))
+    let mut added: Vec<_> = replacements.into_iter().collect();
+    added.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (path, bytes) in added {
+        files.push(ps5upload_fpkg::source::SourceFile {
+            path: path.clone(),
+            size: bytes.len() as u64,
+        });
+        generated.insert(path, std::borrow::Cow::Owned(bytes));
+    }
+    crate::lz4::overlay(source, files, generated)
 }
 
 /// Where a recovery's temporary folders go: the PS5's Dump Forge folder, else the system's.

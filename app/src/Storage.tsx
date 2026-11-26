@@ -6,10 +6,12 @@ import { runtimePlatform, type RuntimePlatform } from "./api";
 import { ViewSwitch, type SourceSelection } from "./common";
 import { Files } from "./Files";
 import { useMessages } from "./i18n";
-import type { Action } from "./jobs";
+import { fix15Text } from "./fix15Text";
+import { PackageVerify } from "./PackageVerify";
+import type { Action, Job } from "./jobs";
 import { Packages } from "./Packages";
 
-type View = "files" | "packages";
+type View = "files" | "packages" | "check";
 
 export type HandOff = (e: { path: string; kind: SourceSelection["kind"] }) => void;
 
@@ -19,6 +21,8 @@ export function Storage(props: {
   onConvert: HandOff;
   dispatch: (a: Action) => void;
   onConnect?: () => void;
+  jobs: Job[];
+  onQueue: () => void;
 }) {
   const t = useMessages().storage;
   const packages = useMessages().install.view;
@@ -41,8 +45,8 @@ export function Storage(props: {
     refocus.current = false;
     screen.current?.querySelector<HTMLElement>(":scope > div:not([hidden]) .view-switch [role=radio][aria-checked=true]")?.focus();
   }, [view]);
-  // One switch, first in the shown view's card head; only with two views (the PS5).
-  const switcher = ps5 && (
+  // Each view has the switch in its card header.
+  const switcher = (
     <ViewSwitch
       label={t.views}
       value={view}
@@ -50,7 +54,8 @@ export function Storage(props: {
       options={[
         // Under 400px the labels hide (still the options' names): fr/es/pt overflow a phone's card.
         { id: "files", icon: "folder", label: <span className="view-label">{t.files}</span> },
-        { id: "packages", icon: "package", label: <span className="view-label">{packages}</span> },
+        ...(ps5 ? [{ id: "packages" as const, icon: "package" as const, label: <span className="view-label">{packages}</span> }] : []),
+        { id: "check", icon: "check", label: <span className="view-label">{fix15Text().verify}</span> },
       ]}
     />
   );
@@ -65,6 +70,10 @@ export function Storage(props: {
           onConvert={props.onConvert}
           switcher={switcher}
         />
+      </div>
+      <div hidden={view !== "check"}>
+        <PackageVerify switcher={switcher} jobs={props.jobs} dispatch={props.dispatch} onQueue={props.onQueue}
+          onBuild={path => props.onConvert({ path, kind: "pkg" })} />
       </div>
       {ps5 && (
         <div hidden={view !== "packages"}>

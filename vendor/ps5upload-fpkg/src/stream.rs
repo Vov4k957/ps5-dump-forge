@@ -44,6 +44,7 @@ pub struct StreamRequest<'a> {
     pub extras: &'a [cnt_write::ExtraEntry],
     /// PlayGo chunks; see [`crate::playgo`].
     pub playgo_chunks: u16,
+    pub playgo_layout: Option<&'a std::sync::Arc<crate::playgo::SourceLayout>>,
     /// Compress the inner image with Kraken (see [`crate::kraken_image`]), spooling it where
     /// this says. `None` stores it uncompressed.
     pub kraken_spool: Option<KrakenSpool>,
@@ -520,11 +521,12 @@ pub fn write_package(
         }
         None => plan.mount_files(),
     };
-    let playgo = crate::playgo::build(
+    let playgo = crate::playgo::build_for_request(
         request.content_id,
         &mount_files,
         cnt_offset,
         request.playgo_chunks,
+        request.playgo_layout,
     )?;
     let cnt = cnt_write::write(&CntParams {
         content_id: request.content_id,

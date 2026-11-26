@@ -343,6 +343,14 @@ pub fn verify_package(path: &Path, passcode: &str) -> Result<Report> {
 
     match si::read(&mut file)? {
         Some(s) => {
+            install_metadata(&mut file, &cnt, &s, &mut r)?;
+            for m in &s.members {
+                r.push(
+                    format!("si ZIP CRC-32 {}", m.name),
+                    si::member_crc(&mut file, m, &mut |_| Ok(()))?,
+                    "",
+                );
+            }
             let crc_name = format!("config/{}/playgo-chunk.crc", cnt.content_id);
             match s.members.iter().find(|m| m.name == crc_name) {
                 Some(m) => {
@@ -360,6 +368,40 @@ pub fn verify_package(path: &Path, passcode: &str) -> Result<Report> {
         None => r.push("si zip present", false, "no trailing STORED ZIP"),
     }
     Ok(r)
+}
+
+fn install_metadata(
+    file: &mut PkgFile,
+    cnt: &cnt::Cnt,
+    s: &si::Si,
+    report: &mut Report,
+) -> Result<()> {
+    report.push(
+        "si pfsimage.xml present",
+        s.members
+            .iter()
+            .any(|m| m.name == "common/etc/pfsimage.xml" && m.size != 0),
+        "",
+    );
+    let member = s
+        .members
+        .iter()
+        .find(|m| m.name == "common/etc/playgo-chunk.dat");
+    let mut equal = false;
+    if let (Some(m), Some(e)) = (member, cnt.entry(cnt::ids::PLAYGO_CHUNK)) {
+        let data = cnt.payload(e);
+        if m.size == data.len() as u64 && !data.is_empty() {
+            equal = true;
+            for (i, chunk) in data.chunks(1 << 20).enumerate() {
+                if file.read_at(m.offset + (i as u64) * (1 << 20), chunk.len())? != chunk {
+                    equal = false;
+                    break;
+                }
+            }
+        }
+    }
+    report.push("si playgo-chunk.dat matches the container", equal, "");
+    Ok(())
 }
 
 /// Verify a package without holding it: every block is read and decrypted on demand, and
@@ -487,6 +529,9 @@ pub fn verify_file_controlled(
     if !fih.pfs_size.is_multiple_of(BLOCK) {
         return format_err("outer image size is not a whole number of blocks");
     }
+    if fih.pfs_offset + fih.pfs_size > file.len() {
+        return format_err("outer image extends beyond the package");
+    }
     let count = fih.pfs_size / BLOCK;
     let digests = match cnt.image_digests() {
         Some(d) if d.len() as u64 == count => d,
@@ -529,6 +574,9 @@ pub fn verify_file_controlled(
     // blocks set bit 47, and the superblock is not encrypted at all.
     let read_block = |file: &mut PkgFile, index: u64| -> Result<Vec<u8>> {
         stop()?;
+        if index >= count {
+            return format_err("outer block reference is outside the image");
+        }
         let raw = file.read_at(fih.pfs_offset + index * BLOCK, BLOCK as usize)?;
         if index == sb_index {
             return Ok(raw);
@@ -553,6 +601,9 @@ pub fn verify_file_controlled(
         "",
     );
     let nodes = outer::parse_dinodes(&table, superblock.dinode_count as u64);
+    if nodes.len() < 3 {
+        return format_err("the outer inode table is missing its root entries");
+    }
     for (ino, node) in nodes.iter().enumerate() {
         // The data blocks are checked by the sweep below; here it is the dinode's own
         // records and every level of its indirect tables.
@@ -596,6 +647,12 @@ pub fn verify_file_controlled(
             .chain(std::iter::once(data..count))
             .collect(),
     };
+    let install = si::read(&mut file)?;
+    let sweep_bytes = sweep * BLOCK;
+    let work = sweep_bytes
+        + install.as_ref().filter(|_| seed.is_none()).map_or(0, |s| {
+            s.zip_start + s.members.iter().map(|m| m.size).sum::<u64>()
+        });
     for run in runs {
         let mut at = run.start;
         while at < run.end {
@@ -605,11 +662,11 @@ pub fn verify_file_controlled(
             bad += failing_blocks(&raw, at, sb_index, xts.as_ref(), &digests);
             at += n;
             done += n;
-            progress(done * BLOCK, sweep * BLOCK);
+            progress(done * BLOCK, work);
         }
     }
     stop()?;
-    progress(done * BLOCK, sweep * BLOCK);
+    progress(done * BLOCK, work);
     r.push(
         if plaintext_mode {
             "outer blocks match their imagedigs entry"
@@ -638,6 +695,9 @@ pub fn verify_file_controlled(
         // The flat-path table hashes each uroot name to the inode its dirent records.
         let flt = read_block(&mut file, nodes[1].direct[0].block as u64)?;
         let count = crate::le32(&flt, 0x2C) as usize;
+        if count > flt.len().saturating_sub(0x40) / 16 {
+            return format_err("outer flat-path table has too many entries");
+        }
         let mut checked = 0usize;
         let mut ok = count > 0;
         for entry in uroot.iter().filter(|d| !d.name.starts_with('.')) {
@@ -660,22 +720,66 @@ pub fn verify_file_controlled(
         );
     }
 
-    match si::read(&mut file)? {
+    match install {
         Some(s) => {
+            let mut checked = sweep_bytes;
+            let mut advance = |bytes: u64| {
+                stop()?;
+                checked += bytes;
+                progress(checked, work);
+                Ok(())
+            };
+            if seed.is_none() {
+                install_metadata(&mut file, &cnt, &s, &mut r)?;
+                for m in &s.members {
+                    r.push(
+                        format!("si ZIP CRC-32 {}", m.name),
+                        si::member_crc(&mut file, m, &mut advance)?,
+                        "",
+                    );
+                }
+            }
             let crc_name = format!("config/{}/playgo-chunk.crc", cnt.content_id);
             match s.members.iter().find(|m| m.name == crc_name) {
-                Some(m) => {
-                    let stored = file.read_at(m.offset, m.size as usize)?;
-                    // Sampled with the sweep: the whole table would read the package again.
-                    let ok = match seed {
-                        None => {
-                            stored
-                                == si::chunk_crc_table_controlled(&mut file, s.zip_start, cancel)?
-                        }
-                        Some(seed) => si::chunk_crc_sampled(&mut file, s.zip_start, &stored, seed)?,
+                Some(m) if m.size == s.zip_start.div_ceil(BLOCK) * 4 => {
+                    let batches = s.zip_start.div_ceil(si::CRC_BATCH * BLOCK);
+                    let picked: Box<dyn Iterator<Item = u64>> = match seed {
+                        Some(seed) => Box::new(crate::sample::pick(batches, seed, 128).into_iter()),
+                        None => Box::new(0..batches),
                     };
-                    r.push("si playgo-chunk.crc", ok, format!("{} bytes", m.size));
+                    let mut ok = true;
+                    let mut checked_batches = 0u64;
+                    for b in picked {
+                        checked_batches += 1;
+                        stop()?;
+                        let start = b * si::CRC_BATCH * BLOCK;
+                        let len = (s.zip_start - start).min(si::CRC_BATCH * BLOCK);
+                        let crcs = si::batch_crcs(&mut file, start, len)?;
+                        let stored =
+                            file.read_at(m.offset + b * si::CRC_BATCH * 4, crcs.len() * 4)?;
+                        ok &= crcs
+                            .iter()
+                            .zip(stored.as_chunks::<4>().0)
+                            .all(|(c, record)| c.to_le_bytes() == *record);
+                        if seed.is_none() {
+                            advance(len)?;
+                        }
+                    }
+                    r.push(
+                        "si playgo-chunk.crc",
+                        ok,
+                        format!(
+                            "{} bytes{}",
+                            m.size,
+                            if seed.is_some() {
+                                format!(" ({checked_batches} of {batches} batches sampled)")
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    );
                 }
+                Some(_) => r.push("si playgo-chunk.crc", false, "invalid table length"),
                 None => r.push("si playgo-chunk.crc", false, format!("{crc_name} missing")),
             }
         }

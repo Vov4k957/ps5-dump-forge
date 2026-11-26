@@ -7,8 +7,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use ps5_dump_forge_core::{
-    ConvertRequest, DeleteError, Event, Format, JobReport, Jobs, KrakenLevel, ScannedFolder,
-    VerifyMode, default_output, extraction_findings, inspect, stale_parts,
+    ConvertRequest, DeleteError, Event, Format, JobReport, Jobs, KrakenLevel, PackageCheck,
+    PackageMetadata, ScannedFolder, VerifyMode, default_output, extraction_findings, inspect,
+    stale_parts,
 };
 use ps5upload_fpkg::source::SourceTree;
 
@@ -70,6 +71,8 @@ fn request(source: &Path, format: Format, output: &Path) -> ConvertRequest {
         restore_metadata: false,
         delete_source: false,
         pack_profile: None,
+        check_package: None,
+        package_metadata: None,
         archive_password: None,
     }
 }
@@ -2452,4 +2455,197 @@ fn a_conversion_fake_signs_an_unsigned_eboot() {
     // The segment's bytes are carried; the source is untouched.
     assert!(signed.windows(0x100).any(|w| w == &elf[0x100..0x200]));
     assert_eq!(std::fs::read(src.join("eboot.bin")).unwrap(), elf);
+}
+
+#[test]
+fn checks_existing_package_read_only() {
+    let root = dir("verify-existing");
+    let src = root.join("src");
+    game(&src);
+    write(&src, "sce_sys/icon0.png", &[0x89; 300]);
+    let pkg = root.join("game.pkg");
+    run(request(&src, Format::Pkg, &pkg)).1.unwrap();
+    let original = std::fs::read(&pkg).unwrap();
+    let check = |full| ConvertRequest {
+        check_package: Some(PackageCheck {
+            full,
+            passcode: None,
+        }),
+        ..request(&pkg, Format::Pkg, Path::new(""))
+    };
+    let report = run(check(false)).1.unwrap();
+    assert_eq!(report.verify.mode, VerifyMode::Format);
+    assert_eq!(report.verify.checked_bytes, 0);
+    let report = run(check(true)).1.unwrap();
+    assert!(report.verify.checked_bytes > 0);
+    assert_eq!(std::fs::read(&pkg).unwrap(), original);
+
+    let mut file = ps5upload_fpkg::PkgFile::open(&pkg).unwrap();
+    let fih = ps5upload_fpkg::fih::parse(&original).unwrap();
+    let cnt = ps5upload_fpkg::cnt::read(&mut file, fih.cnt_offset).unwrap();
+    let info = ps5upload_fpkg::si::read(&mut file).unwrap().unwrap();
+    let xml = info
+        .members
+        .iter()
+        .find(|m| m.name == "common/etc/pfsimage.xml")
+        .unwrap();
+    let mut damaged_xml = original.clone();
+    damaged_xml[xml.offset as usize + 12] ^= 1;
+    std::fs::write(&pkg, &damaged_xml).unwrap();
+    assert!(run(check(false)).1.is_ok());
+    let (events, result) = run(check(true));
+    assert!(
+        result.is_err()
+            && format!("{events:?}").contains("FAIL si ZIP CRC-32 common/etc/pfsimage.xml")
+    );
+    assert_eq!(std::fs::read(&pkg).unwrap(), damaged_xml);
+    let icon = cnt.entry(ps5upload_fpkg::cnt::ids::ICON0_PNG).unwrap();
+    let mut changed = original;
+    changed[(fih.cnt_offset + u64::from(icon.offset)) as usize] ^= 1;
+    std::fs::write(&pkg, &changed).unwrap();
+    assert!(run(check(false)).1.is_ok());
+    let failure = run(check(true)).1.unwrap_err();
+    assert!(failure.contains("integrity"), "{failure}");
+    assert_eq!(std::fs::read(&pkg).unwrap(), changed);
+    assert!(stale_parts(&root).is_empty());
+}
+
+#[test]
+fn source_metadata_requires_keystone_and_uses_playgo_chunk_count() {
+    let root = dir("source-package-metadata");
+    let src = root.join("src");
+    game(&src);
+    let pkg = root.join("game.pkg");
+    let build = ConvertRequest {
+        kraken_level: KrakenLevel::Stored,
+        package_metadata: Some(PackageMetadata::default()),
+        ..request(&src, Format::Pkg, &pkg)
+    };
+    let missing = run(build.clone()).1.unwrap_err();
+    assert!(missing.contains("keystone"), "{missing}");
+    assert!(!pkg.exists());
+
+    write(&src, "sce_sys/keystone", &[0u8; 96]);
+    let mut layout = vec![0u8; 0x100];
+    layout[..8].copy_from_slice(b"plgx\0\x10\0\0");
+    layout[0x0a..0x0c].copy_from_slice(&3u16.to_le_bytes());
+    layout[0x0e..0x10].copy_from_slice(&1u16.to_le_bytes());
+    layout[0x10..0x14].copy_from_slice(&0x100u32.to_le_bytes());
+    write(&src, "sce_sys/playgo-chunk.dat", &layout);
+    let before = snapshot(&src);
+    run(build).1.unwrap();
+    assert_eq!(snapshot(&src), before);
+    let mut file = ps5upload_fpkg::PkgFile::open(&pkg).unwrap();
+    let fih = ps5upload_fpkg::fih::parse(&file.read_at(0, 0x100).unwrap()).unwrap();
+    let cnt = ps5upload_fpkg::cnt::read(&mut file, fih.cnt_offset).unwrap();
+    let chunks = cnt.payload(cnt.entry(ps5upload_fpkg::cnt::ids::PLAYGO_CHUNK).unwrap());
+    assert_eq!(
+        u16::from_le_bytes(chunks[0x0a..0x0c].try_into().unwrap()),
+        3
+    );
+}
+
+#[test]
+fn source_playgo_and_metadata_survive_a_pkg_to_pkg_rebuild() {
+    use ps5upload_fpkg::{PkgFile, cnt, fih, si};
+    let root = dir("pkg-playgo-roundtrip");
+    let src = root.join("src");
+    game(&src);
+    write(&src, "sce_sys/keystone", &[0; 96]);
+    let scenario=br#"{"scenarioCount":2,"scenarioDefaultId":1,"scenarioDefaultLanguage":"ru-RU","chunkDefaultLanguage":"ru-RU","chunkSupportedLanguages":["en-US","ru-RU"],"scenarios":[{"id":0,"type":"playmode","ru-RU":{"title":"Base & initial"}},{"id":1,"type":"playmode","ru-RU":{"title":"All"}}]}"#;
+    write(&src, "sce_sys/playgo-scenario.json", scenario);
+    let build = |source: &Path, target: &Path, chunks: u16| {
+        run(ConvertRequest {
+            kraken_level: KrakenLevel::Stored,
+            package_metadata: Some(PackageMetadata {
+                playgo_chunks: Some(chunks),
+                ..Default::default()
+            }),
+            ..request(source, Format::Pkg, target)
+        })
+        .1
+        .unwrap();
+    };
+    let first = root.join("first.pkg");
+    let second = root.join("second.pkg");
+    build(&src, &first, 300);
+    // Exercise the ordinary Build/API request without passing a profile.
+    run(request(&first, Format::Pkg, &second)).1.unwrap();
+    let tables = |path: &Path| {
+        let mut file = PkgFile::open(path).unwrap();
+        let header = fih::parse(&file.read_at(0, 256).unwrap()).unwrap();
+        let c = cnt::read(&mut file, header.cnt_offset).unwrap();
+        let si = si::read(&mut file).unwrap().unwrap();
+        let manifest = si
+            .members
+            .iter()
+            .find(|m| m.name == "common/etc/pfsimage.xml")
+            .unwrap();
+        let xml = String::from_utf8(
+            file.read_at(manifest.offset, manifest.size as usize)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            xml.contains("Base &amp; initial") && xml.contains(r#"<scenarios num="2" default="1""#)
+        );
+        let get = |id| c.payload(c.entry(id).unwrap()).to_vec();
+        let chunk = get(cnt::ids::PLAYGO_CHUNK);
+        assert_eq!(u16::from_le_bytes(chunk[10..12].try_into().unwrap()), 300);
+        assert_eq!(get(cnt::ids::PLAYGO_SCENARIO_JSON), scenario);
+        (get(cnt::ids::PLAYGO_HASH_TABLE), get(cnt::ids::PLAYGO_FICM))
+    };
+    assert_eq!(tables(&first), tables(&second));
+}
+
+#[test]
+fn plain_asset_profile_leaves_emulation_files_out_of_the_new_package() {
+    let root = dir("plain-package-assets");
+    let src = root.join("src");
+    game(&src);
+    let pkg = root.join("plain.pkg");
+    let build = ConvertRequest {
+        kraken_level: KrakenLevel::Stored,
+        package_metadata: Some(PackageMetadata {
+            plain_assets: true,
+            ..PackageMetadata::default()
+        }),
+        ..request(&src, Format::Pkg, &pkg)
+    };
+    write(&src, "eboot.bin", b"\x7fELF fake eboot libSceAmpr.prx");
+    write(&src, "sce_sys/keystone", &[0; 96]);
+    let runtime = [
+        "ampr_emu.index",
+        "fakelib/libSceAmpr.sprx",
+        "fakelib/libScePlayGo.sprx",
+        "fakelib2/LIBSCEAMPR.SPRX",
+        "fakelib2/libScePlayGo.sprx",
+    ];
+    for file in runtime {
+        write(&src, file, b"runtime fixture");
+    }
+    write(&src, "ampr_zstd.index", b"AMPRZPK1");
+    let error = run(build.clone()).1.unwrap_err();
+    assert!(
+        error.contains("ampr_zstd.index") && error.contains("invalid size"),
+        "{error}"
+    );
+    assert!(!pkg.exists());
+    std::fs::remove_file(src.join("ampr_zstd.index")).unwrap();
+
+    let before = snapshot(&src);
+    run(build).1.unwrap();
+    assert_eq!(snapshot(&src), before);
+    // Conversion to a folder can generate an AMPR index. Read the package itself here.
+    let mut contents = ps5_dump_forge_fpkg::FpkgSource::open(&pkg, None).unwrap();
+    for file in runtime {
+        assert!(
+            !contents.files().iter().any(|entry| entry.path == file),
+            "{file}"
+        );
+    }
+    assert_eq!(
+        contents.read("data/big.bin").unwrap(),
+        std::fs::read(src.join("data/big.bin")).unwrap()
+    );
 }

@@ -12,13 +12,14 @@ import { getPrefs } from "../prefs";
 import { inspectSource } from "../password";
 import { useOutput } from "../target";
 import { backportStep } from "./backport";
+import { pkgProfileStep } from "./PkgProfile";
 import { optionsStep } from "./options";
 import { packsStep, ResultSlot, type PacksState } from "./packs";
 import "./build.css";
 import type { AnyStep, BuildCtx, DeriveCtx, SummaryLine } from "./steps";
 
 /** In screen order: a step reads the facts of those before it. */
-const STEPS: AnyStep[] = [packsStep, backportStep, optionsStep];
+const STEPS: AnyStep[] = [packsStep, backportStep, pkgProfileStep, optionsStep];
 
 const KRAKEN_LEVEL: Record<KrakenLevel, number> = { stored: 0, fast: 1, balanced: 2, smallest: 3 };
 

@@ -9,6 +9,10 @@ Releases: single files, no archives (by user decision): per OS and arch (arm64, 
 `ps5/README.md` holds the payload's details (harness, HTTP routes, tile/self copy/launch on open, U1–U10
 write safety); `docs/LZ4.md` the Pack user guide (zstd and LZ4 packs); `docs/zstd.md` the zstd pack format; `docs/packing.md` the TOML profiles of the packing strategy (`docs/packing-sample.toml` a sample).
 
+## Direct FPKG rebuilds in this fork
+
+A full application package selected as both source and target uses the fix15 APP profile by default. Expose its logical PlayGo entries to the writer, retain the source map and scenarios, and preserve the language files that this map names. Apply the SDK 2.79 size calculation once. The ordinary 0.6.0 builder still serves the other output formats. Existing package verification is a read-only job in Storage. Its results can open the same file in Build. See [the profile guide](docs/fix15.md).
+
 ## Layout
 - `crates/ps5-dump-forge-core`: everything a job does. Own folder scanner (no symlink follow,
   exact names; no per-file open on unix: type, nlink and read permission from the lstat (mode bits, else
@@ -430,7 +434,7 @@ write safety); `docs/LZ4.md` the Pack user guide (zstd and LZ4 packs); `docs/zst
   **fpkg exception** (by user decision, D7): a `.pkg` never carries an AMPR runtime: `Runtime::pkg_action` →
   `Omit` for an AMPR title or wherever a runtime is there (`lz4::leave_out_for_pkg`), nothing installed, the
   console's loader provides it (kraken-mount's shared ampr-emu-ng); the builder's fresh `ampr_emu.index` lists no
-  runtime. It holds for every `.pkg` Forge writes: a conversion, an unpack into `.pkg`, a packed source as it is,
+  runtime. Outside the fix15 APP profile this holds for each `.pkg` Forge writes: a conversion, an unpack into `.pkg`, a packed source as it is,
   an Edit rebuild (log "leaving out fakelib/libSceAmpr.sprx: a .pkg carries no AMPR runtime, ...").
   `Lz4Facts.runtime` names the runtime (`forge_release`/`forge_trace`/`zstd` (ampr-emu-ng)/`other`/`none`),
   `runtime_version` its version, `shipped_runtime_version` the ampr_emu last bundled; `runtime_action` (plain

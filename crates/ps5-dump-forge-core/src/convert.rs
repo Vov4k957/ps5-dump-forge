@@ -616,6 +616,9 @@ pub(crate) fn log_cadence(cadence: &mut crate::durable::Cadence, ctx: &Ctx) {
 
 /// The `Progress` stages a job reports, in order: the request decides them (`.pkg`'s middle ones are the builder's).
 pub(crate) fn stages(req: &ConvertRequest) -> Vec<&'static str> {
+    if req.check_package.is_some() {
+        return crate::package_check::STAGES.to_vec();
+    }
     if req.install.is_some() {
         return crate::install::STAGES.to_vec();
     }
@@ -654,6 +657,30 @@ fn conversion_stages(format: Format, packing: bool) -> Vec<&'static str> {
 }
 
 pub(crate) fn convert(req: &ConvertRequest, ctx: &Ctx) -> anyhow::Result<JobReport> {
+    if let Some(check) = &req.check_package {
+        if req.install.is_some()
+            || req.recover_metadata.is_some()
+            || req.restore_metadata
+            || req.delete_source
+            || !req.transfer.is_empty()
+            || !req.extract.is_empty()
+            || !req.edits.is_empty()
+            || req.package_metadata.is_some()
+        {
+            bail!("a package check cannot be combined with another job");
+        }
+        return crate::package_check::run(&req.source, check, ctx);
+    }
+    if req.package_metadata.is_some()
+        && (req.format != Format::Pkg
+            || req.recover_metadata.is_some()
+            || req.install.is_some()
+            || !req.transfer.is_empty()
+            || !req.extract.is_empty()
+            || !req.edits.is_empty())
+    {
+        bail!("source metadata preparation requires a conversion to .pkg");
+    }
     if req.delete_source
         && (req.install.is_some()
             || !req.transfer.is_empty()
@@ -717,6 +744,21 @@ pub(crate) fn convert(req: &ConvertRequest, ctx: &Ctx) -> anyhow::Result<JobRepo
     ctx.stages(&stages(req));
     ctx.progress("scan", 0, 1);
     let kind = Kind::of(&req.source)?;
+    // Old clients do not send a profile. Direct package rebuilds must still keep the install layout.
+    let with_source_layout;
+    let req = if !rebuild
+        && kind == Kind::Pkg
+        && req.format == Format::Pkg
+        && req.package_metadata.is_none()
+    {
+        with_source_layout = ConvertRequest {
+            package_metadata: Some(crate::PackageMetadata::default()),
+            ..req.clone()
+        };
+        &with_source_layout
+    } else {
+        req
+    };
     // Before the open, which reads all of a patch (an edit's rebuild is refused by its scan).
     if kind == Kind::Pkg && !rebuild && ps5_dump_forge_fpkg::is_patch(&req.source) {
         return Err(preflight_failed(vec![preflight::PATCH_SOURCE.to_string()]));
@@ -743,6 +785,17 @@ pub(crate) fn convert(req: &ConvertRequest, ctx: &Ctx) -> anyhow::Result<JobRepo
                 *ctx.read.borrow_mut() = Some(read);
                 (tree, stamp)
             }
+            Kind::Pkg
+                if req.format == Format::Pkg
+                    && req.package_metadata.is_some()
+                    && !crate::net::is_network(&req.source) =>
+            {
+                let tree = FpkgSource::open_with_playgo(&req.source, None)?;
+                (
+                    Box::new(JunkFiltered::new(Box::new(tree))) as Box<dyn SourceTree>,
+                    stamp,
+                )
+            }
             _ => (open_source(&req.source, kind, ctx.cancel)?, stamp),
         };
         if req.delete_source && kind != Kind::Folder {
@@ -757,7 +810,7 @@ pub(crate) fn convert(req: &ConvertRequest, ctx: &Ctx) -> anyhow::Result<JobRepo
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
     // Sony's metadata over the source's, before anything lists the tree (a later index lists it).
     let mut source = match req.restore_metadata && !rebuild {
-        true => crate::metadata::overlay(source, req.format == Format::Pkg, ctx)?,
+        true => crate::metadata::overlay(source, ctx)?,
         false => source,
     };
     // Into a folder or `.ffpkg`, a module whose name differs from what `eboot.bin` loads only in case takes eboot's spelling (upstream: Unity titles crashed at start); an edit never renames.

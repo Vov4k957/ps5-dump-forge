@@ -1,5 +1,15 @@
 <p align="center"><img src="app/src-tauri/icons/128x128@2x.png" width="128" alt="PS5 Dump Forge"></p>
 
+# Dump Forge 0.6.0 · fix15
+
+Форк для проверки готовых FPKG и потоковой пересборки приложений с исходной разметкой PlayGo.
+
+1. Открой **Хранилище → Проверка PKG**, выбери локальный файл, затем **Формат и целостность → Проверить**.
+2. Нажми **Пересобрать в FPKG** или открой файл через **Сборка**. Выбери **Пакеты → Нет** и **FPKG**. Для готового приложения профиль **fix15** включается автоматически.
+3. Укажи новое имя. В дополнительных параметрах включи **Полная проверка**. DF читает данные из исходного пакета и пишет новый файл через временный `.part`. Для результата требуется место на диске.
+
+[Настройки, совместимость и команды CLI](docs/fix15.md)
+
 Runs on PS5, Windows, macOS and Linux, and converts and edits every format: game `folders`, `exfat`, `ffpkg`, `ffpfs`,
 `ffpfsc` and `FPKG (pkg)` packages, straight from `zip`, `7z` and `rar` too, and packs games into `zstd` and `LZ4` asset packs.
 
@@ -84,24 +94,11 @@ file from the computer the same way. Both need an ELF loader that listens on the
 
 ## Download and run
 
-Every release archive on the Releases page holds the app and the `ps5-dump-forge` command-line tool. There is
-nothing to install, and the app writes only its own WebView data, so keep it in any folder you can write to. At every start the app and the console's page check GitHub
-for a newer release and offer it (on the PS5, **Update** downloads it and hands it to the ELF loader).
+The console build of this fork uses a single ELF. Automatic update checks use this fork's releases.
 
-### PS5 (jailbroken, with an ELF loader)
+### PS5
 
-- **Load it** with any ELF loader: send `ps5-dump-forge-<version>-ps5.elf` to elfldr's port 9021
-  (`nc -w 3 <ps5-ip> 9021 < ps5-dump-forge-<version>-ps5.elf`), or list it in an autoloader's
-  `autoload.txt`, or use **Install on PS5** in the desktop app's Connect tab. A notification says Dump Forge is
-  launched; open it from its icon.
-- **Keep it updated with [ps5-payload-manager](https://github.com/itsPLK/ps5-payload-manager):** add
-  `https://github.com/quer3q/ps5-dump-forge/releases/latest/download/payloads.json` as a custom
-  repository. Each published release carries that catalog (the `.elf` and its SHA-256, which the manager checks
-  on every download); `latest` is the newest release that isn't a pre-release.
-  Dump Forge's own **Update** doesn't change the manager's copy: if the manager loads Dump Forge at boot, it
-  starts the version the manager last installed, so update it in the manager too.
-- **Open the UI** from the Dump Forge icon, or in any browser on the same network:
-  `http://<ps5-ip>:8095`. In the console's browser, **L2** / **R2** switch tabs.
+Открой файл `ps5-dump-forge-0.6.0-fix15-ps5.elf` в менеджере нагрузок. После запуска веб-интерфейс доступен на `http://<IP-PS5>:8095`. В браузере консоли переключай разделы кнопками **L2** и **R2**.
 
 ### macOS (11 or later)
 

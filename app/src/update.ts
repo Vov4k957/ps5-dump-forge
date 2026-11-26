@@ -2,7 +2,7 @@
 // than this build and carries this platform's file. No setting and nothing stored; any failure
 // is silence. No runtime imports, so a plain `node` can drive it (scripts/check-update.mjs).
 
-export const LATEST_URL = "https://api.github.com/repos/quer3q/ps5-dump-forge/releases/latest";
+export const LATEST_URL = "https://api.github.com/repos/Vov4k957/ps5-dump-forge/releases/latest";
 export const CHECK_TIMEOUT_MS = 10000;
 
 /** What this build updates to: its version and the release file's full name, `{v}` standing
@@ -56,7 +56,7 @@ function carries(release: unknown, name: string): boolean {
 }
 
 /** A release by its tag. */
-export const tagUrl = (version: string) => `https://api.github.com/repos/quer3q/ps5-dump-forge/releases/tags/v${version}`;
+export const tagUrl = (version: string) => `https://api.github.com/repos/Vov4k957/ps5-dump-forge/releases/tags/v${version}`;
 
 /** GET `url` as JSON within `CHECK_TIMEOUT_MS` (no cookies, no cache); null on anything else. */
 async function ask(url: string, f: typeof fetch): Promise<unknown> {

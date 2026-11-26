@@ -39,6 +39,7 @@ const MIB: u64 = 1024 * 1024;
 pub(crate) fn source_findings(
     tree: &mut dyn SourceTree,
     info: &GameInfo,
+    generate_ampr_index: bool,
 ) -> (Vec<String>, Vec<String>, bool) {
     let mut findings = Vec::new();
     let mut notes = Vec::new();
@@ -88,6 +89,9 @@ pub(crate) fn source_findings(
     // ponytail: readiness scans eboot.bin for libSceAmpr (up to ~80 MiB, not cancellable); `prepare` reuses the answer.
     let readiness = source::readiness(tree);
     for c in &readiness.checks {
+        if !generate_ampr_index && c.name == "ampr_emu.index for a libSceAmpr title" {
+            continue;
+        }
         let mark = if c.ok { "ok" } else { "warning" };
         notes.push(format!("readiness [{mark}] {}: {}", c.name, c.detail));
     }
@@ -113,7 +117,7 @@ pub(crate) fn source_findings(
     let ampr = readiness.imports_ampr;
     // `prepare` indexes a libSceAmpr title or one with its own index, except a packed one (kept as it is); a manifest that doesn't read skips this check (`prepare` fails with it).
     let own_index = files.iter().any(|p| p.eq_ignore_ascii_case(AMPR_INDEX));
-    if (ampr || own_index) && matches!(source::packed_kind(tree), Ok(None)) {
+    if generate_ampr_index && (ampr || own_index) && matches!(source::packed_kind(tree), Ok(None)) {
         let listed: Vec<String> = files
             .iter()
             .filter(|p| !p.eq_ignore_ascii_case(AMPR_INDEX))
@@ -253,6 +257,7 @@ fn build_request(req: &ConvertRequest, dir: &Path, imports_ampr: bool) -> BuildR
     let mut request = BuildRequest::production(&req.source, dir);
     request.threads = req.compression_threads;
     request.imports_ampr = Some(imports_ampr);
+    request.generate_ampr_index = keep_ampr_index(req);
     request.level = match req.kraken_level {
         KrakenLevel::Fast => Level::Fast,
         KrakenLevel::Balanced => Level::Balanced,
@@ -260,6 +265,12 @@ fn build_request(req: &ConvertRequest, dir: &Path, imports_ampr: bool) -> BuildR
         KrakenLevel::Stored => Level::Stored,
     };
     request
+}
+
+fn keep_ampr_index(req: &ConvertRequest) -> bool {
+    !req.package_metadata
+        .as_ref()
+        .is_some_and(|meta| meta.plain_assets)
 }
 
 /// Free bytes a package of about `size` needs: 1% more and 64 MiB for the destination's filesystem.
@@ -275,7 +286,7 @@ pub(crate) fn size(
     dir: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<u64, Vec<String>> {
-    let (findings, _, imports_ampr) = source_findings(tree, info);
+    let (findings, _, imports_ampr) = source_findings(tree, info, keep_ampr_index(req));
     if !findings.is_empty() {
         return Err(findings);
     }
@@ -307,7 +318,10 @@ pub(crate) fn run(
     in_place: bool,
 ) -> anyhow::Result<JobReport> {
     ctx.log(CONSOLE);
-    let (more, notes, imports_ampr) = source_findings(tree.as_mut(), info);
+    if !keep_ampr_index(req) {
+        tree = crate::package_metadata::plain_assets(tree, ctx)?;
+    }
+    let (more, notes, imports_ampr) = source_findings(tree.as_mut(), info, keep_ampr_index(req));
     findings.extend(more);
     for note in notes {
         ctx.log(note);
@@ -316,10 +330,12 @@ pub(crate) fn run(
     if !findings.is_empty() {
         bail!("preflight failed:\n  {}", findings.join("\n  "));
     }
-    ctx.progress("preflight", 1, 1);
-
     let dir = out.parent().expect("output_path gives a parent");
-    let request = build_request(req, dir, imports_ampr);
+    let mut request = build_request(req, dir, imports_ampr);
+    if let Some(options) = &req.package_metadata {
+        tree = crate::package_metadata::prepare(tree, options, &mut request, ctx)?;
+    }
+    ctx.progress("preflight", 1, 1);
     let stage = Cell::new(Stage::Check.id());
     let sized = Cell::new(false);
     let mut on_stage = |s: Stage| {
@@ -862,7 +878,7 @@ mod tests {
 
     fn findings_of(tree: &mut Mem) -> (Vec<String>, Vec<String>, bool) {
         let (info, _) = preflight::input(tree);
-        source_findings(tree, &info)
+        source_findings(tree, &info, true)
     }
 
     #[test]

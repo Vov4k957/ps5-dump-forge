@@ -241,6 +241,8 @@ fn request(source: &Path, format: Format, output: &Path) -> ConvertRequest {
         restore_metadata: false,
         delete_source: false,
         pack_profile: None,
+        check_package: None,
+        package_metadata: None,
         archive_password: None,
     }
 }

@@ -109,6 +109,108 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Emit the same ownership, initial list and languages as the rebuilt binary tables.
+fn source_chunkinfo(
+    xml: &mut String,
+    pg: &crate::playgo::PlayGo,
+    layout: &crate::playgo::SourceLayout,
+) {
+    let default_bit = 1u64 << (63 - layout.default_language);
+    let _ = writeln!(
+        xml,
+        r#"    <languages default="{}">0x{:016x}</languages>"#,
+        layout.default_language, layout.language_mask
+    );
+    let _ = writeln!(
+        xml,
+        r#"    <scenarios num="{}" default="{}" groups="0">"#,
+        layout.scenarios.len(),
+        layout.default_scenario
+    );
+    let total_size = |chunks: &[u16]| {
+        let mut seen = vec![false; pg.mchunks.len()];
+        let mut bytes = 0;
+        for &id in chunks {
+            for &m in &pg.chunks[id as usize] {
+                if !std::mem::replace(&mut seen[m as usize], true) {
+                    bytes += pg.mchunks[m as usize].1;
+                }
+            }
+        }
+        bytes
+    };
+    for (id, s) in layout.scenarios.iter().enumerate() {
+        let _ = writeln!(
+            xml,
+            r#"      <scenario id="{id}" type="{}" name="{}">"#,
+            s.binary_type,
+            escape(&s.name)
+        );
+        for tag in ["overall", "default"] {
+            let include =
+                |id: u16| tag == "overall" || layout.chunks[id as usize].mask & default_bit != 0;
+            let selected: Vec<_> = s.ids.iter().copied().filter(|id| include(*id)).collect();
+            let initial = s.ids[..s.initial].iter().filter(|&&id| include(id)).count();
+            let list = selected
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let _ = writeln!(
+                xml,
+                r#"        <{tag} initials="{initial}" num="{}" init-size="{}" total="{}">{list}</{tag}>"#,
+                selected.len(),
+                total_size(&selected[..initial]),
+                total_size(&selected)
+            );
+        }
+        xml.push_str("      </scenario>\n");
+    }
+    xml.push_str("    </scenarios>\n");
+    let _ = writeln!(
+        xml,
+        r#"    <chunks num="{}" default="0x{:016x}">"#,
+        layout.chunks.len(),
+        layout.language_mask
+    );
+    let mut owners = vec![(0usize, 0u64, false); pg.mchunks.len()];
+    for (id, (c, ms)) in layout.chunks.iter().zip(&pg.chunks).enumerate() {
+        let list = ms.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
+        let _ = writeln!(
+            xml,
+            r#"      <chunk id="{id}" flag="0x{:02x}" locus="0x{:02x}" language="0x{:016x}" disps="0x{:04x}" num="{}" size="{}" name="{}">{list}</chunk>"#,
+            c.flag,
+            c.locus,
+            c.mask,
+            c.disps,
+            ms.len(),
+            pg.chunk_size(id),
+            escape(&c.name)
+        );
+        for &m in ms {
+            let (count, mask, different) = &mut owners[m as usize];
+            *different |= *count != 0 && *mask != c.mask;
+            *count += 1;
+            *mask = c.mask;
+        }
+    }
+    xml.push_str("    </chunks>\n");
+    let _ = writeln!(
+        xml,
+        r#"    <outers num="{}" overlapped="{}" language-overlapped="{}">"#,
+        pg.mchunks.len(),
+        owners.iter().filter(|o| o.0 > 1).count(),
+        owners.iter().filter(|o| o.2).count()
+    );
+    for (m, ((offset, size), (count, _, _))) in pg.mchunks.iter().zip(owners).enumerate() {
+        let _ = writeln!(
+            xml,
+            r#"      <outer id="{m}" image="0" offset="0x{offset:016x}" size="0x{size:016x}" chunks="{count}"/>"#
+        );
+    }
+    xml.push_str("    </outers>\n");
+}
+
 /// A string field of the packaged `param.json`, if it is a string.
 fn param_field(param_json: &[u8], key: &str) -> Option<String> {
     let text = String::from_utf8_lossy(param_json);
@@ -348,51 +450,55 @@ pub fn build(p: &ManifestParams) -> Vec<u8> {
         pg.chunk_dat.len()
     );
     let _ = writeln!(xml, "    <contentid>{}</contentid>", escape(p.content_id));
-    xml.push_str("    <languages default=\"1\">0xffffffffffffffff</languages>\n");
-    xml.push_str("    <scenarios num=\"1\" default=\"0\" groups=\"0\">\n");
-    let _ = writeln!(
-        xml,
-        "      <scenario id=\"0\" type=\"{scenario_type}\" name=\"\">"
-    );
-    for tag in ["overall", "default"] {
+    if let Some(layout) = &pg.layout {
+        source_chunkinfo(&mut xml, pg, layout);
+    } else {
+        xml.push_str("    <languages default=\"1\">0xffffffffffffffff</languages>\n");
+        xml.push_str("    <scenarios num=\"1\" default=\"0\" groups=\"0\">\n");
         let _ = writeln!(
+            xml,
+            "      <scenario id=\"0\" type=\"{scenario_type}\" name=\"\">"
+        );
+        for tag in ["overall", "default"] {
+            let _ = writeln!(
             xml,
             "        <{tag} initials=\"1\" num=\"{n}\" init-size=\"{initial}\" total=\"{total}\">{all_chunks}</{tag}>"
         );
-    }
-    xml.push_str("      </scenario>\n");
-    xml.push_str("    </scenarios>\n");
-    let _ = writeln!(
-        xml,
-        "    <chunks num=\"{n}\" default=\"0xffffffffffffffff\">"
-    );
-    for (k, owned) in pg.chunks.iter().enumerate() {
-        let name = if n == 1 {
-            String::new()
-        } else {
-            format!("Chunk #{k}")
-        };
+        }
+        xml.push_str("      </scenario>\n");
+        xml.push_str("    </scenarios>\n");
         let _ = writeln!(
+            xml,
+            "    <chunks num=\"{n}\" default=\"0xffffffffffffffff\">"
+        );
+        for (k, owned) in pg.chunks.iter().enumerate() {
+            let name = if n == 1 {
+                String::new()
+            } else {
+                format!("Chunk #{k}")
+            };
+            let _ = writeln!(
             xml,
             "      <chunk id=\"{k}\" flag=\"0x80\" locus=\"0x03\" language=\"0xffffffffffffffff\" disps=\"0x0011\" num=\"{}\" size=\"{}\" name=\"{name}\">{}</chunk>",
             owned.len(),
             pg.chunk_size(k),
             ids(&mut owned.iter().map(|&m| u64::from(m)))
         );
-    }
-    xml.push_str("    </chunks>\n");
-    let _ = writeln!(
-        xml,
-        "    <outers num=\"{}\" overlapped=\"0\" language-overlapped=\"0\">",
-        pg.mchunks.len()
-    );
-    for (m, (offset, size)) in pg.mchunks.iter().enumerate() {
+        }
+        xml.push_str("    </chunks>\n");
         let _ = writeln!(
+            xml,
+            "    <outers num=\"{}\" overlapped=\"0\" language-overlapped=\"0\">",
+            pg.mchunks.len()
+        );
+        for (m, (offset, size)) in pg.mchunks.iter().enumerate() {
+            let _ = writeln!(
             xml,
             "      <outer id=\"{m}\" image=\"0\" offset=\"0x{offset:016x}\" size=\"0x{size:016x}\" chunks=\"1\"/>"
         );
+        }
+        xml.push_str("    </outers>\n");
     }
-    xml.push_str("    </outers>\n");
     xml.push_str("  </chunkinfo>\n");
 
     // The outer PFS: the five-inode template this writer lays out, block for block.

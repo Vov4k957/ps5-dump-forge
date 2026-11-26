@@ -48,3 +48,13 @@
 /* A switch row with a "Recommended" notice at its end (Restore metadata online). */
 .screen.build .field.b-has-rec { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .screen.build .b-rec { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--ok); white-space: nowrap; }
+
+.fix15-details { margin-block: .55rem; }
+.fix15-details summary { cursor: pointer; padding-block: .4rem; }
+.fix15-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(12rem, 100%), 1fr)); gap: .85rem; margin-block: .65rem; }
+.fix15-fields > label { display: grid; align-content: start; gap: .35rem; min-width: 0; }
+.fix15-fields input, .fix15-fields select { box-sizing: border-box; width: 100%; min-height: 2.5rem; }
+.fix15-fields small { line-height: 1.4; opacity: .78; }
+.fix15-wide { grid-column: 1 / -1; }
+.fix15-modes { display: flex; flex-wrap: wrap; gap: .4rem 1.25rem; margin: .65rem 0; padding: .55rem .8rem; min-width: 0; }
+.fix15-modes label { display: inline-flex; align-items: center; gap: .25rem; min-height: 2rem; cursor: pointer; }

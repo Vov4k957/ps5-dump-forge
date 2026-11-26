@@ -343,6 +343,8 @@ export function App() {
             hidden={tab !== "storage"}
           >
             <StorageScreen
+              jobs={allJobs}
+              onQueue={openQueue}
               visible={tab === "storage"}
               onEdit={editEntry}
               onConvert={convertEntry}

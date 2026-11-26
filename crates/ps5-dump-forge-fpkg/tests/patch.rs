@@ -61,6 +61,14 @@ fn a_patch_lists_only_the_files_it_carries_whole() {
     let omit = (at - pfs_offset) / B;
     let path = built.path.with_extension("patch.pkg");
     std::fs::write(&path, patch_of(&pkg, &[omit])).unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    ps5_dump_forge_fpkg::match_companion(&path, &built.path, &cancel).unwrap();
+    let unrelated = path.with_extension("unrelated.pkg");
+    let mut other = pkg.clone();
+    // Even a package with the same content id can describe a different image.
+    other[0x80] ^= 1;
+    std::fs::write(&unrelated, other).unwrap();
+    assert!(ps5_dump_forge_fpkg::match_companion(&path, &unrelated, &cancel).is_err());
 
     let mut source = FpkgSource::open(&path, None).unwrap();
     let listed: Vec<String> = source.files().iter().map(|f| f.path.clone()).collect();

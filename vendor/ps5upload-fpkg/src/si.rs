@@ -13,6 +13,7 @@ pub struct Member {
     /// Absolute offset of the member's bytes in the package.
     pub offset: u64,
     pub size: u64,
+    pub crc32: u32,
 }
 
 pub struct Si {
@@ -29,10 +30,9 @@ pub fn read(file: &mut PkgFile) -> Result<Option<Si>> {
     let tail_len = total.min(EOCD_LEN as u64 + 0xFFFF);
     let tail_start = total - tail_len;
     let tail = file.read_at(tail_start, tail_len as usize)?;
-    let Some(rel) = (0..=tail.len() - EOCD_LEN)
-        .rev()
-        .find(|&i| le32(&tail, i) == EOCD_SIG)
-    else {
+    let Some(rel) = (0..=tail.len() - EOCD_LEN).rev().find(|&i| {
+        le32(&tail, i) == EOCD_SIG && i + EOCD_LEN + usize::from(le16(&tail, i + 20)) == tail.len()
+    }) else {
         return Ok(None);
     };
     let entries = le16(&tail, rel + 10) as usize;
@@ -44,36 +44,108 @@ pub fn read(file: &mut PkgFile) -> Result<Option<Si>> {
     }
     let cd_abs = eocd - cd_size;
     let zip_start = cd_abs - cd_off;
+    // Only metadata belongs in the SI directory. Bound it before any on-disk length allocates.
+    if le32(&tail, rel + 4) != 0
+        || usize::from(le16(&tail, rel + 8)) != entries
+        || cd_size < entries as u64 * 46
+        || cd_size > 16 << 20
+    {
+        return format_err("invalid SI central directory length or entry count");
+    }
     let cd = file.read_at(cd_abs, cd_size as usize)?;
-
     let mut members = Vec::with_capacity(entries);
-    let mut pos = 0usize;
+    let mut names = std::collections::HashSet::new();
+    let mut ranges = Vec::with_capacity(entries);
+    let mut pos = 0;
     for _ in 0..entries {
         if pos + 46 > cd.len() || le32(&cd, pos) != CENTRAL_SIG {
             return format_err("SI central directory is malformed");
         }
-        let method = le16(&cd, pos + 10);
-        let size = le32(&cd, pos + 24) as u64;
-        let name_len = le16(&cd, pos + 28) as usize;
-        let extra = le16(&cd, pos + 30) as usize;
-        let comment = le16(&cd, pos + 32) as usize;
-        let local = zip_start + le32(&cd, pos + 42) as u64;
-        if pos + 46 + name_len > cd.len() {
-            return format_err("SI central directory name out of range");
+        let h = &cd[pos..];
+        let flags = le16(h, 8);
+        let crc32 = le32(h, 16);
+        let size = u64::from(le32(h, 24));
+        let name_len = usize::from(le16(h, 28));
+        let len = 46 + name_len + usize::from(le16(h, 30)) + usize::from(le16(h, 32));
+        if len > h.len()
+            || le16(h, 10) != 0
+            || le16(h, 34) != 0
+            || flags & !0x0808 != 0
+            || u64::from(le32(h, 20)) != size
+        {
+            return format_err("invalid or unsupported STORED SI member");
         }
-        let name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]).into_owned();
-        pos += 46 + name_len + extra + comment;
-        if method != 0 {
-            return format_err(format!("SI member {name} is not STORED"));
+        let raw_name = &h[46..46 + name_len];
+        let name = std::str::from_utf8(raw_name)
+            .map_err(|_| crate::Error::Format("invalid SI member name".into()))?;
+        if name.is_empty() || !names.insert(name) {
+            return format_err("empty or duplicate SI member name");
+        }
+        let local = zip_start + u64::from(le32(h, 42));
+        if cd_abs.saturating_sub(local) < 30 {
+            return format_err(format!(
+                "SI member {name} has an invalid local header offset"
+            ));
         }
         let lh = file.read_at(local, 30)?;
-        if le32(&lh, 0) != LOCAL_SIG {
-            return format_err(format!("SI member {name} has no local header"));
+        if le32(&lh, 0) != LOCAL_SIG
+            || le16(&lh, 6) != flags
+            || le16(&lh, 8) != 0
+            || usize::from(le16(&lh, 26)) != name_len
+            || file.read_at(local + 30, name_len)? != raw_name
+        {
+            return format_err(format!("SI member {name} has an inconsistent local header"));
         }
-        let offset = local + 30 + le16(&lh, 26) as u64 + le16(&lh, 28) as u64;
-        members.push(Member { name, offset, size });
+        let offset = local + 30 + name_len as u64 + u64::from(le16(&lh, 28));
+        if offset > cd_abs || size > cd_abs - offset {
+            return format_err(format!("SI member {name} exceeds its data region"));
+        }
+        let mut end = offset + size;
+        if flags & 8 == 0 {
+            if lh[14..26] != h[16..28] {
+                return format_err(format!(
+                    "SI member {name} has inconsistent checksum or length"
+                ));
+            }
+        } else {
+            let sign = file.read_at(end, 4)?;
+            let descriptor = end + if le32(&sign, 0) == 0x0807_4b50 { 4 } else { 0 };
+            end = descriptor + 12;
+            if end > cd_abs || file.read_at(descriptor, 12)? != h[16..28] {
+                return format_err(format!("SI member {name} has an incorrect data descriptor"));
+            }
+        }
+        ranges.push((local, end));
+        members.push(Member {
+            name: name.into(),
+            offset,
+            size,
+            crc32,
+        });
+        pos += len;
+    }
+    ranges.sort_unstable();
+    if pos != cd.len() || ranges.windows(2).any(|p| p[0].1 > p[1].0) {
+        return format_err("overlapping SI members or incorrect directory length");
     }
     Ok(Some(Si { zip_start, members }))
+}
+
+/// Hash a STORED member in bounded pieces.
+pub(crate) fn member_crc(
+    file: &mut PkgFile,
+    member: &Member,
+    advance: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<bool> {
+    let mut crc = crc32fast::Hasher::new();
+    let mut read = 0;
+    while read < member.size {
+        let len = (member.size - read).min(1024 * 1024);
+        crc.update(&file.read_at(member.offset + read, len as usize)?);
+        read += len;
+        advance(len)?;
+    }
+    Ok(crc.finalize() == member.crc32)
 }
 
 /// CRC-32C of every 64 KiB block before the SI ZIP, little-endian.

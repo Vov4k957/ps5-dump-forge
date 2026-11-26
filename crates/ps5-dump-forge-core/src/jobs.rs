@@ -348,6 +348,12 @@ fn at_or_in(path: &Path, read: &Path) -> bool {
 /// The paths a job reads or writes: source, output, its `.part`s, an archive's later parts,
 /// an edit's undo journal and added files.
 fn used_paths(job: JobId, req: &ConvertRequest) -> Vec<PathBuf> {
+    if req.check_package.is_some() {
+        return vec![
+            req.source.clone(),
+            crate::package_check::remastered_path(&req.source),
+        ];
+    }
     // An install: the package and its existing sidecar, nothing written.
     if let Some(package) = &req.install {
         return install_paths(package);

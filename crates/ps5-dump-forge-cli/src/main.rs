@@ -11,15 +11,18 @@ use std::time::Duration;
 
 use ps5_dump_forge_core::{
     ArchivePassword, ConvertRequest, Edit, Event, Format, Jobs, KrakenLevel, Lz4Mode, Lz4Runtime,
-    MetadataRecovery, VerifyMode,
+    MetadataRecovery, PackageCheck, PackageMetadata, VerifyMode,
 };
 
 const USAGE: &str = "\
 usage: ps5-dump-forge inspect <path> [--json] [--password-stdin]
+       ps5-dump-forge verify <package.pkg> [--full] [--passcode-stdin]
        ps5-dump-forge convert <source> --to folder|exfat|ffpkg|ffpfs|ffpfsc|pkg|lz4
                          [--password-stdin]
                          [--inner exfat|ffpkg|ffpfs] [-o <output>] [--threads N]
                          [--remove-backport] [--full-verify] [--delete-source] [--restore-metadata]
+                         [--source-metadata] [--playgo-chunks N] [--playgo-languages en-US,ru-RU] [--sdk-major N]
+                         [--plain-assets | --keep-emulation-files] [--empty-uds | --strict-uds]
                          [--kraken fast|balanced|smallest|stored]
                          [--level 0..9] [--lz4-unpack | --lz4-pack]
                          [--lz4-level 0|3..12] [--keep-ampr-emu]
@@ -60,6 +63,10 @@ usage: ps5-dump-forge inspect <path> [--json] [--password-stdin]
             re-read every byte of the output to verify it (takes longer); by default
             verification is fast: every structural check, small files whole and a random
             sample of the rest
+  --plain-assets
+            with --to pkg: leave AMPR/PlayGo emulator files out of an unpacked source
+  --empty-uds
+            with --to pkg: use empty archives for missing or corrupt UDS with a valid binding
   --delete-source
             once the output is verified and in place, delete the source (every part of a
             multi-part archive) as the app's Delete does; if it can't, the source stays and
@@ -147,6 +154,11 @@ enum Cli {
         json: bool,
         password_stdin: bool,
     },
+    Verify {
+        path: PathBuf,
+        full: bool,
+        passcode_stdin: bool,
+    },
     Convert {
         request: ConvertRequest,
         password_stdin: bool,
@@ -189,6 +201,26 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
         }
         return Ok(Cli::Update { install });
     }
+    if command == "verify" {
+        let (mut path, mut full, mut passcode_stdin) = (None, false, false);
+        for arg in args {
+            match arg.to_str() {
+                Some("-h" | "--help") => return Ok(Cli::Help),
+                Some("--full") => full = true,
+                Some("--passcode-stdin") => passcode_stdin = true,
+                Some(flag) if flag.starts_with('-') => {
+                    return Err(format!("unknown option {flag:?}"));
+                }
+                _ if path.is_none() => path = Some(PathBuf::from(arg)),
+                _ => return Err("verify takes one .pkg path".into()),
+            }
+        }
+        return Ok(Cli::Verify {
+            path: path.ok_or("verify needs a .pkg path")?,
+            full,
+            passcode_stdin,
+        });
+    }
     let mut positional = Vec::new();
     let (mut json, mut to, mut output) = (false, None, None);
     let (mut threads, mut inner, mut remove_backport) = (None, None, false);
@@ -202,6 +234,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
     let (mut zstd_pack, mut zstd_level, mut zstd_unpack) = (false, None, false);
     let mut pack_profile = None;
     let mut password_stdin = false;
+    let mut package_metadata = None::<PackageMetadata>;
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
         let text = |v: OsString| v.into_string().map_err(|_| "option values must be text");
@@ -211,6 +244,58 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
             "--password-stdin" => password_stdin = true,
             "--remove-backport" => remove_backport = true,
             "--full-verify" => full_verify = true,
+            "--source-metadata" => {
+                package_metadata.get_or_insert_with(PackageMetadata::default);
+            }
+            "--keep-emulation-files" => {
+                package_metadata
+                    .get_or_insert_with(PackageMetadata::default)
+                    .plain_assets = false;
+            }
+            "--strict-uds" => {
+                package_metadata
+                    .get_or_insert_with(PackageMetadata::default)
+                    .empty_uds = false;
+            }
+            "--plain-assets" => {
+                package_metadata
+                    .get_or_insert_with(PackageMetadata::default)
+                    .plain_assets = true;
+            }
+            "--empty-uds" => {
+                package_metadata
+                    .get_or_insert_with(PackageMetadata::default)
+                    .empty_uds = true;
+            }
+            "--playgo-chunks" => {
+                let n = text(value("--playgo-chunks")?)?
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|n| (1..=800).contains(n))
+                    .ok_or("--playgo-chunks takes 1 through 800")?;
+                package_metadata
+                    .get_or_insert_with(PackageMetadata::default)
+                    .playgo_chunks = Some(n);
+            }
+            "--playgo-languages" => {
+                let languages = value("--playgo-languages")?
+                    .to_str()
+                    .ok_or("--playgo-languages needs UTF-8")?
+                    .to_owned();
+                package_metadata
+                    .get_or_insert_with(PackageMetadata::default)
+                    .playgo_languages = Some(languages);
+            }
+            "--sdk-major" => {
+                let n = text(value("--sdk-major")?)?
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| *n != 0)
+                    .ok_or("--sdk-major takes 1 through 13")?;
+                package_metadata
+                    .get_or_insert_with(PackageMetadata::default)
+                    .sdk_major = Some(n);
+            }
             "--delete-source" => delete_source = true,
             "--restore-metadata" => restore_metadata = true,
             "--to" => to = Some(parse_format(&text(value("--to")?)?)?),
@@ -290,6 +375,9 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
             }
             if kraken_level.is_some() && format != Format::Pkg {
                 return Err("--kraken only goes with --to pkg".into());
+            }
+            if package_metadata.is_some() && format != Format::Pkg {
+                return Err("source metadata options only go with --to pkg".into());
             }
             if ffpfsc_level.is_some() && format != Format::Ffpfsc {
                 return Err("--level only goes with --to ffpfsc".into());
@@ -373,6 +461,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, String> {
                     install: None,
                     recover_metadata: None,
                     restore_metadata,
+                    check_package: None,
+                    package_metadata,
                     delete_source,
                     pack_profile,
                     archive_password: None,
@@ -520,6 +610,8 @@ fn base_request(source: PathBuf, format: Format) -> ConvertRequest {
         install: None,
         recover_metadata: None,
         restore_metadata: false,
+        check_package: None,
+        package_metadata: None,
         delete_source: false,
         archive_password: None,
     }
@@ -675,6 +767,17 @@ fn main() -> ExitCode {
             password_stdin,
         } => match archive_password(password_stdin) {
             Ok(password) => inspect(&path, password.as_ref(), json),
+            Err(e) => usage_error(&e),
+        },
+        Cli::Verify {
+            path,
+            full,
+            passcode_stdin,
+        } => match archive_password(passcode_stdin) {
+            Ok(passcode) => run_request(ConvertRequest {
+                check_package: Some(PackageCheck { full, passcode }),
+                ..base_request(path, Format::Pkg)
+            }),
             Err(e) => usage_error(&e),
         },
         Cli::Convert {
@@ -1083,6 +1186,7 @@ fn run_request(request: ConvertRequest) -> ExitCode {
             request.output.display()
         );
     }
+    let checking_package = request.check_package.is_some();
     let job = jobs.start(request);
     let mut cancelled = false;
     let result = loop {
@@ -1107,7 +1211,8 @@ fn run_request(request: ConvertRequest) -> ExitCode {
     match result {
         Ok(report) => {
             eprintln!(
-                "ps5-dump-forge: wrote {} ({} files, {} bytes)",
+                "ps5-dump-forge: {} {} ({} files, {} bytes)",
+                if checking_package { "checked" } else { "wrote" },
                 report.output.display(),
                 report.files,
                 report.bytes
@@ -1117,6 +1222,7 @@ fn run_request(request: ConvertRequest) -> ExitCode {
             }
             let v = &report.verify;
             match v.mode {
+                VerifyMode::Format => eprintln!("ps5-dump-forge: Package structure check passed"),
                 VerifyMode::Fast => eprintln!(
                     "ps5-dump-forge: Fast verification passed: {} of {} bytes in {} samples \
                      (seed {}); --full-verify re-reads every byte",

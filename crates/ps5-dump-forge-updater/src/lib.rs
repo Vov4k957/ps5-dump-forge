@@ -18,7 +18,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const SEND_TIME: Duration = Duration::from_secs(120);
 /// Redirects included: the PS5 page waits a minute.
 const DOWNLOAD_TIME: Duration = Duration::from_secs(50);
-const RELEASES: &str = "https://github.com/quer3q/ps5-dump-forge/releases/download";
+const RELEASES: &str = "https://github.com/Vov4k957/ps5-dump-forge/releases/download";
 const MAGIC: &[u8; 4] = b"\x7fELF";
 
 pub fn plain_version(v: &str) -> bool {
@@ -287,7 +287,7 @@ fn install_from(
     }
 }
 
-const LATEST: &str = "https://api.github.com/repos/quer3q/ps5-dump-forge/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/Vov4k957/ps5-dump-forge/releases/latest";
 const MAX_JSON: u64 = 4 << 20;
 const MAX_CLI: u64 = 64 << 20;
 const CLI_TIME: Duration = Duration::from_secs(120);

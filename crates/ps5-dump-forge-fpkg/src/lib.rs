@@ -91,6 +91,66 @@ fn container_paths() -> impl Iterator<Item = (u32, &'static str)> {
     .chain(PROTECTED.iter().map(|(id, path, _, _)| (*id, *path)))
 }
 
+/// Match the compact patch's embedded FIH and CNT to the complete image before verifying it.
+pub fn match_companion(
+    path: &Path,
+    full: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    fn open(p: &Path) -> Result<Pkg> {
+        let f = std::fs::File::open(p)?;
+        let n = f.metadata()?.len();
+        Ok(Pkg::new(Box::new(f), n))
+    }
+    let mut p = open(path)?;
+    let mut r = open(full)?;
+    let mut head = [0; 0x48];
+    p.read_at(0, &mut head)?;
+    if !lih::is_lih(&head) || pfs::le64(&head, 0x18) != p.len || pfs::le64(&head, 0x28) != BLOCK {
+        return Err(err(CORRUPT, "invalid compact patch header"));
+    }
+    let cnt = lih::container_at(&mut p)?;
+    let cnt_size = pfs::le64(&head, 0x38);
+    let header = pfs::header(&mut r)?;
+    let patch_cnt = pfs::container(&mut p, cnt)?;
+    if cnt_size < 0x1000
+        || patch_cnt.entries.iter().any(|e| {
+            e.at.checked_add(e.size)
+                .is_none_or(|end| end > cnt + cnt_size)
+        })
+    {
+        return Err(err(CORRUPT, "truncated compact patch container"));
+    }
+    let mut a = vec![0; 1 << 20];
+    let mut b = vec![0; 1 << 20];
+    for (left, right, len) in [
+        (pfs::le64(&head, 0x20), 0, BLOCK),
+        (cnt, header.cnt_offset, cnt_size),
+    ] {
+        let mut pos = 0;
+        while pos < len {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let n = (len - pos).min(a.len() as u64) as usize;
+            p.read_at(
+                left.checked_add(pos)
+                    .ok_or_else(|| err(CORRUPT, "invalid patch offset"))?,
+                &mut a[..n],
+            )?;
+            r.read_at(right + pos, &mut b[..n])?;
+            if a[..n] != b[..n] {
+                return Err(err(
+                    CORRUPT,
+                    "the remastered companion does not match the selected compact patch",
+                ));
+            }
+            pos += n as u64;
+        }
+    }
+    Ok(())
+}
+
 /// Where container entry `e` is read from; a protected one is decrypted onto `held`. `None`
 /// when that fails (left out, `facts` says why).
 fn place_entry(
@@ -176,12 +236,35 @@ impl FpkgSource {
         Self::from_reader(Box::new(file), len, path.display().to_string(), passcode)
     }
 
+    /// Expose the container's logical PlayGo tables when rebuilding with the source metadata profile.
+    pub fn open_with_playgo(path: &Path, passcode: Option<&str>) -> Result<Self> {
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        Self::read_options(
+            Box::new(file),
+            len,
+            path.display().to_string(),
+            passcode,
+            true,
+        )
+    }
+
     /// [`FpkgSource::open`] over any seekable bytes of known length (a file, a view into one).
     pub fn from_reader(
         file: Box<dyn ReadSeek>,
         len: u64,
         label: impl Into<String>,
         passcode: Option<&str>,
+    ) -> Result<Self> {
+        Self::read_options(file, len, label, passcode, false)
+    }
+
+    fn read_options(
+        file: Box<dyn ReadSeek>,
+        len: u64,
+        label: impl Into<String>,
+        passcode: Option<&str>,
+        playgo: bool,
     ) -> Result<Self> {
         let label = label.into();
         let passcode = passcode.unwrap_or(DEFAULT_PASSCODE);
@@ -348,7 +431,13 @@ impl FpkgSource {
         let mut conflicts = Vec::new();
         let mut from_container = 0usize;
         let mut held: Vec<Vec<u8>> = Vec::new();
-        for (id, path) in container_paths() {
+        let metadata = [
+            (ids::PLAYGO_CHUNK, "sce_sys/playgo-chunk.dat"),
+            (ids::PLAYGO_HASH_TABLE, "sce_sys/playgo-hash-table.dat"),
+            (ids::PLAYGO_FICM, "sce_sys/playgo-ficm.dat"),
+            (ids::PLAYGO_SCENARIO_JSON, "sce_sys/playgo-scenario.json"),
+        ];
+        for (id, path) in container_paths().chain(metadata.into_iter().filter(|_| playgo)) {
             let Some(e) = cnt.entry(id) else { continue };
             // An empty slot is how the builder leaves an icon out.
             if e.size == 0 {
@@ -370,6 +459,10 @@ impl FpkgSource {
                     "{path}: the image has a file at {dir}, where the container's entry needs a directory; the image wins"
                 ));
                 continue;
+            }
+            if playgo && metadata.iter().any(|m| m.0 == id) {
+                // A rebuilt image may contain stale copies. Its install layout is the CNT copy.
+                files.retain(|(f, _)| f.path != path);
             }
             if let Some((f, _)) = files.iter().find(|(f, _)| f.path == path) {
                 if f.size != e.size {

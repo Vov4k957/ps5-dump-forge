@@ -84,6 +84,8 @@ was a truncated placeholder). `LICENSE-ps5upload` here is that file, unmodified 
 repository's `LICENSE`). The grant is GPL-3.0-or-later, as upstream's notice and both
 `Cargo.toml`s say.
 
+The fork adds patch 0026 for source PlayGo maps and install metadata verification.
+
 ## Checking and regenerating
 
 The patches apply, in order, to a pristine upstream checkout and reproduce this folder exactly.

@@ -1,0 +1,1530 @@
+diff --git a/ps5upload-fpkg/src/build.rs b/ps5upload-fpkg/src/build.rs
+index 1a3aca15e02e848733605b5bc689031a005b624f..68f703fd9eed049d84e12e7c96d1469c86abacff 100644
+--- a/ps5upload-fpkg/src/build.rs
++++ b/ps5upload-fpkg/src/build.rs
+@@ -54,6 +54,8 @@ pub struct BuildRequest {
+     pub firmware: Option<String>,
+     /// PlayGo chunks (1 through 255). `PS5UPLOAD_FPKG_CHUNKS` overrides the default.
+     pub playgo_chunks: u16,
++    /// Logical source layout. Physical byte ranges are recalculated for the output image.
++    pub playgo_layout: Option<std::sync::Arc<crate::playgo::SourceLayout>>,
+     /// Lay the inner image out as Sony's packages are, block by block, Kraken-compressed (see
+     /// [`crate::kraken_image`]). On by default: retail games have played from it on a FW 5.10
+     /// console (Spider-Man 2 stored, Minecraft compressed). `PS5UPLOAD_FPKG_KRAKEN_STORE=1`
+@@ -88,6 +90,8 @@ pub struct BuildRequest {
+     /// The scan reads up to 16 MiB of the module plus its dynamic segment, which is slow from a
+     /// source that decodes as it reads (an archive). `None` (every constructor) scans, once.
+     pub imports_ampr: Option<bool>,
++    /// Maintain the runtime's file index when building an unpacked source.
++    pub generate_ampr_index: bool,
+ }
+ 
+ /// The game as the build reads it, made from the source as it was opened, or why it can't be.
+@@ -120,6 +124,7 @@ impl BuildRequest {
+             image_mode: image_mode_from_env(),
+             firmware: firmware_from_env(),
+             playgo_chunks: chunks_from_env(),
++            playgo_layout: None,
+             kraken: !matches!(
+                 std::env::var("PS5UPLOAD_FPKG_KRAKEN").as_deref(),
+                 Ok("0") | Ok("false")
+@@ -133,6 +138,7 @@ impl BuildRequest {
+             threads: None,
+             env_overrides: true,
+             imports_ampr: None,
++            generate_ampr_index: true,
+         }
+     }
+ 
+@@ -158,6 +164,7 @@ impl BuildRequest {
+             image_mode: crate::ImageMode::PlaintextNoAuth,
+             firmware: None,
+             playgo_chunks: crate::playgo::DEFAULT_CHUNKS,
++            playgo_layout: None,
+             kraken: true,
+             level: crate::kraken::Level::Balanced,
+             language: None,
+@@ -165,6 +172,7 @@ impl BuildRequest {
+             threads: None,
+             env_overrides: false,
+             imports_ampr: None,
++            generate_ampr_index: true,
+         }
+     }
+ }
+@@ -655,6 +663,14 @@ fn prepare_with(
+     // Leftovers of an earlier build stay out of this one (see `sdk_rules`).
+     let before = files.len();
+     files.retain(|f| match sdk_rules::excluded(&f.path) {
++        Some(_)
++            if request
++                .playgo_layout
++                .as_ref()
++                .is_some_and(|layout| layout.owns_language_file(&f.path)) =>
++        {
++            true
++        }
+         Some(why) => {
+             progress(&format!("leaving out {} ({why})", f.path));
+             false
+@@ -671,6 +687,9 @@ fn prepare_with(
+     check_cancel(control)?;
+     let warnings: Vec<String> = readiness
+         .warnings()
++        .filter(|c| {
++            request.generate_ampr_index || c.name != "ampr_emu.index for a libSceAmpr title"
++        })
+         .map(|c| format!("{}: {}", c.name, c.detail))
+         .collect();
+     let source_param =
+@@ -797,8 +816,13 @@ fn prepare_with(
+         .filter(|f| f.path != PARAM_JSON)
+         .map(|f| f.size)
+         .sum();
+-    let param_json = match sdk_rules::size_class_rewrite(&param_json, unpacked, files.len() as u64)
+-    {
++    // The source-layout profile already selected the 2.79 size class. Stock DF otherwise uses the newer level-3 rules.
++    let size_class = if request.playgo_layout.is_some() {
++        Ok(None)
++    } else {
++        sdk_rules::size_class_rewrite(&param_json, unpacked, files.len() as u64)
++    };
++    let param_json = match size_class {
+         Ok(Some((rewritten, what))) => {
+             progress(&format!("size class: {what}"));
+             rewritten
+@@ -913,10 +937,12 @@ fn prepare_with(
+             g.default
+         ));
+     }
+-    extras.push(cnt_write::playgo_scenario_extra(
+-        request.language.as_deref(),
+-        game_languages.as_ref(),
+-    ));
++    let mut scenario =
++        cnt_write::playgo_scenario_extra(request.language.as_deref(), game_languages.as_ref());
++    if let Some(layout) = &request.playgo_layout {
++        scenario.data.clone_from(&layout.scenario_json);
++    }
++    extras.push(scenario);
+     // What the container now carries, the image leaves out (see `CONTAINER_ONLY`).
+     let mut carried: std::collections::HashSet<&str> = cnt_write::PRESENTATION
+         .iter()
+@@ -977,7 +1003,7 @@ fn prepare_with(
+         progress(&format!(
+             "keeping the {packs}-packed game's {AMPR_INDEX}: it has to match the packs"
+         ));
+-    } else if dump_index || readiness.imports_ampr {
++    } else if request.generate_ampr_index && (dump_index || readiness.imports_ampr) {
+         files.retain(|f| !f.path.eq_ignore_ascii_case(AMPR_INDEX));
+         let mut listed: Vec<(String, u64)> =
+             files.iter().map(|f| (f.path.clone(), f.size)).collect();
+@@ -1370,6 +1396,7 @@ fn write_mode(
+                 icon_dds: prepared.icon_dds.clone(),
+                 extras: &prepared.extras,
+                 playgo_chunks: request.playgo_chunks,
++                playgo_layout: request.playgo_layout.as_ref(),
+                 kraken_spool: request
+                     .kraken
+                     .then(|| spool_for(out_path, request.env_overrides)),
+@@ -1458,11 +1485,12 @@ fn write_mode(
+ 
+             progress("writing the container");
+             let outer_size = outer.image.len() as u64;
+-            let playgo = crate::playgo::build(
++            let playgo = crate::playgo::build_for_request(
+                 content_id,
+                 &plan.mount_files(),
+                 cnt_offset,
+                 request.playgo_chunks,
++                request.playgo_layout.as_ref(),
+             )?;
+             let cnt = cnt_write::write(&CntParams {
+                 content_id,
+diff --git a/ps5upload-fpkg/src/flt.rs b/ps5upload-fpkg/src/flt.rs
+index 0540f0a31e427b922629cb2f92f042bb99b68dbd..9cf299eb5bfad66216019b2ab86a26d64908aecd 100644
+--- a/ps5upload-fpkg/src/flt.rs
++++ b/ps5upload-fpkg/src/flt.rs
+@@ -67,9 +67,13 @@ pub fn hash_path(path: &str) -> u64 {
+ 
+ /// The raw three-lane sponge over exact bytes.
+ pub fn hash_bytes(bytes: &[u8]) -> u64 {
+-    let mut s0 = SEED0;
+-    let mut s1 = SEED0.rotate_left(11);
+-    let mut s2 = SEED0.rotate_left(23);
++    hash_with_seeds(bytes, SEED0, SEED1)
++}
++
++pub(crate) fn hash_with_seeds(bytes: &[u8], seed: u64, key: u64) -> u64 {
++    let mut s0 = seed;
++    let mut s1 = seed.rotate_left(11);
++    let mut s2 = seed.rotate_left(23);
+     let mut tail = 0u64;
+     if !bytes.is_empty() {
+         let words = (bytes.len() - 1) >> 3;
+@@ -94,7 +98,7 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
+     }
+     let u16 = s1;
+     let u11 = s2;
+-    let u6 = tail ^ s0 ^ SEED1;
++    let u6 = tail ^ s0 ^ key;
+     let u17 = (u11 ^ u16).rotate_left(5) ^ u6;
+     let u18 = (u11 ^ u6).rotate_left(17) ^ u16;
+     let u11 = (u16 ^ u6).rotate_left(1) ^ u11;
+diff --git a/ps5upload-fpkg/src/pfsimage.rs b/ps5upload-fpkg/src/pfsimage.rs
+index 90b4ce7b75013c41ba72baaff629f2816a3a833b..a1fddbd615ac7cb3bd0cc580a1ee75fd417da41f 100644
+--- a/ps5upload-fpkg/src/pfsimage.rs
++++ b/ps5upload-fpkg/src/pfsimage.rs
+@@ -109,6 +109,108 @@ fn escape(text: &str) -> String {
+         .replace('"', "&quot;")
+ }
+ 
++/// Emit the same ownership, initial list and languages as the rebuilt binary tables.
++fn source_chunkinfo(
++    xml: &mut String,
++    pg: &crate::playgo::PlayGo,
++    layout: &crate::playgo::SourceLayout,
++) {
++    let default_bit = 1u64 << (63 - layout.default_language);
++    let _ = writeln!(
++        xml,
++        r#"    <languages default="{}">0x{:016x}</languages>"#,
++        layout.default_language, layout.language_mask
++    );
++    let _ = writeln!(
++        xml,
++        r#"    <scenarios num="{}" default="{}" groups="0">"#,
++        layout.scenarios.len(),
++        layout.default_scenario
++    );
++    let total_size = |chunks: &[u16]| {
++        let mut seen = vec![false; pg.mchunks.len()];
++        let mut bytes = 0;
++        for &id in chunks {
++            for &m in &pg.chunks[id as usize] {
++                if !std::mem::replace(&mut seen[m as usize], true) {
++                    bytes += pg.mchunks[m as usize].1;
++                }
++            }
++        }
++        bytes
++    };
++    for (id, s) in layout.scenarios.iter().enumerate() {
++        let _ = writeln!(
++            xml,
++            r#"      <scenario id="{id}" type="{}" name="{}">"#,
++            s.binary_type,
++            escape(&s.name)
++        );
++        for tag in ["overall", "default"] {
++            let include =
++                |id: u16| tag == "overall" || layout.chunks[id as usize].mask & default_bit != 0;
++            let selected: Vec<_> = s.ids.iter().copied().filter(|id| include(*id)).collect();
++            let initial = s.ids[..s.initial].iter().filter(|&&id| include(id)).count();
++            let list = selected
++                .iter()
++                .map(u16::to_string)
++                .collect::<Vec<_>>()
++                .join(" ");
++            let _ = writeln!(
++                xml,
++                r#"        <{tag} initials="{initial}" num="{}" init-size="{}" total="{}">{list}</{tag}>"#,
++                selected.len(),
++                total_size(&selected[..initial]),
++                total_size(&selected)
++            );
++        }
++        xml.push_str("      </scenario>\n");
++    }
++    xml.push_str("    </scenarios>\n");
++    let _ = writeln!(
++        xml,
++        r#"    <chunks num="{}" default="0x{:016x}">"#,
++        layout.chunks.len(),
++        layout.language_mask
++    );
++    let mut owners = vec![(0usize, 0u64, false); pg.mchunks.len()];
++    for (id, (c, ms)) in layout.chunks.iter().zip(&pg.chunks).enumerate() {
++        let list = ms.iter().map(u32::to_string).collect::<Vec<_>>().join(" ");
++        let _ = writeln!(
++            xml,
++            r#"      <chunk id="{id}" flag="0x{:02x}" locus="0x{:02x}" language="0x{:016x}" disps="0x{:04x}" num="{}" size="{}" name="{}">{list}</chunk>"#,
++            c.flag,
++            c.locus,
++            c.mask,
++            c.disps,
++            ms.len(),
++            pg.chunk_size(id),
++            escape(&c.name)
++        );
++        for &m in ms {
++            let (count, mask, different) = &mut owners[m as usize];
++            *different |= *count != 0 && *mask != c.mask;
++            *count += 1;
++            *mask = c.mask;
++        }
++    }
++    xml.push_str("    </chunks>\n");
++    let _ = writeln!(
++        xml,
++        r#"    <outers num="{}" overlapped="{}" language-overlapped="{}">"#,
++        pg.mchunks.len(),
++        owners.iter().filter(|o| o.0 > 1).count(),
++        owners.iter().filter(|o| o.2).count()
++    );
++    for (m, ((offset, size), (count, _, _))) in pg.mchunks.iter().zip(owners).enumerate() {
++        let _ = writeln!(
++            xml,
++            r#"      <outer id="{m}" image="0" offset="0x{offset:016x}" size="0x{size:016x}" chunks="{count}"/>"#
++        );
++    }
++    xml.push_str("    </outers>\n");
++}
++
+ /// A string field of the packaged `param.json`, if it is a string.
+ fn param_field(param_json: &[u8], key: &str) -> Option<String> {
+     let text = String::from_utf8_lossy(param_json);
+@@ -348,51 +450,55 @@ pub fn build(p: &ManifestParams) -> Vec<u8> {
+         pg.chunk_dat.len()
+     );
+     let _ = writeln!(xml, "    <contentid>{}</contentid>", escape(p.content_id));
+-    xml.push_str("    <languages default=\"1\">0xffffffffffffffff</languages>\n");
+-    xml.push_str("    <scenarios num=\"1\" default=\"0\" groups=\"0\">\n");
+-    let _ = writeln!(
+-        xml,
+-        "      <scenario id=\"0\" type=\"{scenario_type}\" name=\"\">"
+-    );
+-    for tag in ["overall", "default"] {
++    if let Some(layout) = &pg.layout {
++        source_chunkinfo(&mut xml, pg, layout);
++    } else {
++        xml.push_str("    <languages default=\"1\">0xffffffffffffffff</languages>\n");
++        xml.push_str("    <scenarios num=\"1\" default=\"0\" groups=\"0\">\n");
+         let _ = writeln!(
++            xml,
++            "      <scenario id=\"0\" type=\"{scenario_type}\" name=\"\">"
++        );
++        for tag in ["overall", "default"] {
++            let _ = writeln!(
+             xml,
+             "        <{tag} initials=\"1\" num=\"{n}\" init-size=\"{initial}\" total=\"{total}\">{all_chunks}</{tag}>"
+         );
+-    }
+-    xml.push_str("      </scenario>\n");
+-    xml.push_str("    </scenarios>\n");
+-    let _ = writeln!(
+-        xml,
+-        "    <chunks num=\"{n}\" default=\"0xffffffffffffffff\">"
+-    );
+-    for (k, owned) in pg.chunks.iter().enumerate() {
+-        let name = if n == 1 {
+-            String::new()
+-        } else {
+-            format!("Chunk #{k}")
+-        };
++        }
++        xml.push_str("      </scenario>\n");
++        xml.push_str("    </scenarios>\n");
+         let _ = writeln!(
++            xml,
++            "    <chunks num=\"{n}\" default=\"0xffffffffffffffff\">"
++        );
++        for (k, owned) in pg.chunks.iter().enumerate() {
++            let name = if n == 1 {
++                String::new()
++            } else {
++                format!("Chunk #{k}")
++            };
++            let _ = writeln!(
+             xml,
+             "      <chunk id=\"{k}\" flag=\"0x80\" locus=\"0x03\" language=\"0xffffffffffffffff\" disps=\"0x0011\" num=\"{}\" size=\"{}\" name=\"{name}\">{}</chunk>",
+             owned.len(),
+             pg.chunk_size(k),
+             ids(&mut owned.iter().map(|&m| u64::from(m)))
+         );
+-    }
+-    xml.push_str("    </chunks>\n");
+-    let _ = writeln!(
+-        xml,
+-        "    <outers num=\"{}\" overlapped=\"0\" language-overlapped=\"0\">",
+-        pg.mchunks.len()
+-    );
+-    for (m, (offset, size)) in pg.mchunks.iter().enumerate() {
++        }
++        xml.push_str("    </chunks>\n");
+         let _ = writeln!(
++            xml,
++            "    <outers num=\"{}\" overlapped=\"0\" language-overlapped=\"0\">",
++            pg.mchunks.len()
++        );
++        for (m, (offset, size)) in pg.mchunks.iter().enumerate() {
++            let _ = writeln!(
+             xml,
+             "      <outer id=\"{m}\" image=\"0\" offset=\"0x{offset:016x}\" size=\"0x{size:016x}\" chunks=\"1\"/>"
+         );
++        }
++        xml.push_str("    </outers>\n");
+     }
+-    xml.push_str("    </outers>\n");
+     xml.push_str("  </chunkinfo>\n");
+ 
+     // The outer PFS: the five-inode template this writer lays out, block for block.
+diff --git a/ps5upload-fpkg/src/playgo.rs b/ps5upload-fpkg/src/playgo.rs
+index fdab648f9bc0f9bea143599df0f46b34528b998c..609263256be8fa75e11d6525c9239e908cf8ce2c 100644
+--- a/ps5upload-fpkg/src/playgo.rs
++++ b/ps5upload-fpkg/src/playgo.rs
+@@ -18,8 +18,11 @@
+ //! PS4, with two PS5 differences: the mchunk count is the byte at `0x20`, and a chunk's
+ //! mchunk list is `u32` entries. Every table is 16-byte aligned.
+ 
++mod layout;
+ use crate::flt;
+ use crate::{format_err, Result, BLOCK};
++pub use layout::SourceLayout;
++use std::sync::Arc;
+ 
+ /// The chunk count a build uses unless told otherwise.
+ pub const DEFAULT_CHUNKS: u16 = 1;
+@@ -61,6 +64,7 @@ pub fn source_languages(chunk_dat: &[u8]) -> Option<Vec<&'static str>> {
+ /// The three tables, and the map the install manifest repeats.
+ #[derive(Debug, Clone)]
+ pub struct PlayGo {
++    pub(crate) layout: Option<Arc<SourceLayout>>,
+     pub chunk_dat: Vec<u8>,
+     pub hash_table: Vec<u8>,
+     pub ficm: Vec<u8>,
+@@ -145,6 +149,7 @@ pub fn build(
+     entries.sort_by_key(|(hash, _)| *hash);
+ 
+     Ok(PlayGo {
++        layout: None,
+         chunk_dat: chunk_dat(content_id, &chunks, &mchunks, n > 1),
+         hash_table: hash_table(&entries),
+         ficm: ficm(&entries),
+@@ -153,6 +158,19 @@ pub fn build(
+     })
+ }
+ 
++pub(crate) fn build_for_request(
++    content_id: &str,
++    files: &[(String, u64, u64)],
++    cnt_offset: u64,
++    count: u16,
++    layout: Option<&Arc<SourceLayout>>,
++) -> Result<PlayGo> {
++    match layout {
++        Some(layout) => layout.build(content_id, files, cnt_offset),
++        None => build(content_id, files, cnt_offset, count),
++    }
++}
++
+ fn put16(d: &mut [u8], at: usize, v: u16) {
+     d[at..at + 2].copy_from_slice(&v.to_le_bytes());
+ }
+diff --git a/ps5upload-fpkg/src/playgo/layout.rs b/ps5upload-fpkg/src/playgo/layout.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..97880cbae78b6e8d3d096002cd2043feba0d735a
+--- /dev/null
++++ b/ps5upload-fpkg/src/playgo/layout.rs
+@@ -0,0 +1,715 @@
++//! Reuse a source game's logical PlayGo layout while placing the new image's own extents.
++use super::{ficm, hash_table, put16, put32, put64, PlayGo};
++use crate::cnt_write::SCENARIO_LANGUAGES;
++use crate::{flt, format_err, Error, Result, BLOCK};
++use serde_json::{json, Value};
++use std::{
++    collections::{BTreeMap, HashSet},
++    sync::Arc,
++};
++
++pub const MAX_SOURCE_CHUNKS: usize = 800;
++const MAX_SCENARIOS: usize = 5;
++
++fn invalid(detail: &str) -> Error {
++    Error::Format(format!("source PlayGo: {detail}"))
++}
++fn le16(d: &[u8], off: usize) -> u16 {
++    u16::from_le_bytes(d[off..off + 2].try_into().unwrap())
++}
++fn le32(d: &[u8], off: usize) -> u32 {
++    u32::from_le_bytes(d[off..off + 4].try_into().unwrap())
++}
++fn le64(d: &[u8], off: usize) -> u64 {
++    u64::from_le_bytes(d[off..off + 8].try_into().unwrap())
++}
++fn label(data: &[u8], offset: u32) -> Result<String> {
++    let bytes = data
++        .get(offset as usize..)
++        .and_then(|s| s.iter().position(|b| *b == 0).map(|i| &s[..i]))
++        .ok_or_else(|| invalid("unterminated label"))?;
++    let s = std::str::from_utf8(bytes).map_err(|_| invalid("label is not UTF-8"))?;
++    if s.chars().any(|c| {
++        (c < ' ' && !matches!(c, '\n' | '\r' | '\t')) || matches!(c, '\u{fffe}' | '\u{ffff}')
++    }) {
++        return Err(invalid("invalid XML character in label"));
++    }
++    Ok(s.to_owned())
++}
++
++#[derive(Debug)]
++pub(crate) struct Chunk {
++    pub name: String,
++    pub mask: u64,
++    pub flag: u8,
++    pub locus: u8,
++    pub disps: u16,
++}
++#[derive(Debug)]
++pub(crate) struct Scenario {
++    pub name: String,
++    pub binary_type: u8,
++    pub initial: usize,
++    pub ids: Vec<u16>,
++    pub kind: String,
++}
++#[derive(Debug)]
++pub struct SourceLayout {
++    header: [u8; 256],
++    tables: [Vec<u8>; 7],
++    seed: u64,
++    key: u64,
++    map: Vec<(u64, u16)>,
++    pub(crate) chunks: Vec<Chunk>,
++    pub(crate) scenarios: Vec<Scenario>,
++    pub(crate) default_scenario: usize,
++    pub(crate) default_language: usize,
++    pub(crate) language_mask: u64,
++    pub scenario_json: Vec<u8>,
++}
++
++fn language_index(name: &str) -> Option<usize> {
++    SCENARIO_LANGUAGES
++        .iter()
++        .position(|l| l.eq_ignore_ascii_case(name))
++}
++fn language_bit(index: usize) -> u64 {
++    1u64 << (63 - index)
++}
++
++fn serialize(mut dat: Vec<u8>, tables: &[Vec<u8>; 7]) -> Vec<u8> {
++    for (i, table) in tables.iter().enumerate() {
++        let start = dat.len();
++        put32(&mut dat, 0xc0 + i * 8, start as u32);
++        put32(&mut dat, 0xc4 + i * 8, table.len() as u32);
++        dat.extend_from_slice(table);
++        dat.resize(dat.len().next_multiple_of(16), 0);
++    }
++    let size = dat.len();
++    put32(&mut dat, 0x10, size as u32);
++    dat
++}
++
++impl SourceLayout {
++    /// fix15's fallback places ordinary data in chunk zero and creates one zero-filled
++    /// 1-MiB language member per configured language. The caller supplies those files.
++    pub fn fallback(
++        n: u16,
++        input: Option<&[u8]>,
++        fallback_language: &str,
++        requested_languages: Option<&str>,
++    ) -> Result<(Self, Vec<String>)> {
++        if !(1..=MAX_SOURCE_CHUNKS as u16).contains(&n) {
++            return Err(invalid("expected 1 through 800 chunks"));
++        }
++        let lang = language_index(fallback_language)
++            .map(|i| SCENARIO_LANGUAGES[i])
++            .unwrap_or("en-US");
++        let mut bytes = input.map_or_else(
++            || crate::cnt_write::playgo_scenario_json(Some(lang)),
++            |r| r.strip_prefix(b"\xef\xbb\xbf").unwrap_or(r).to_vec(),
++        );
++        let mut doc: Value =
++            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid playgo-scenario.json"))?;
++        if let Some(value) = requested_languages {
++            let languages = value
++                .split(',')
++                .map(|code| {
++                    language_index(code.trim())
++                        .map(|i| SCENARIO_LANGUAGES[i])
++                        .ok_or_else(|| invalid("unknown PlayGo language code"))
++                })
++                .collect::<Result<Vec<_>>>()?;
++            if !doc.is_object() {
++                return Err(invalid("expected a scenario JSON object"));
++            }
++            let prior = doc
++                .get("chunkDefaultLanguage")
++                .unwrap_or(&doc["scenarioDefaultLanguage"])
++                .as_str()
++                .and_then(language_index)
++                .map(|i| SCENARIO_LANGUAGES[i]);
++            let default = prior.filter(|l| languages.contains(l)).unwrap_or_else(|| {
++                if languages.contains(&"en-US") {
++                    "en-US"
++                } else {
++                    languages[0]
++                }
++            });
++            doc["chunkDefaultLanguage"] = json!(default);
++            doc["chunkSupportedLanguages"] = json!(languages);
++            bytes = serde_json::to_vec(&doc).map_err(|_| invalid("cannot encode scenario JSON"))?;
++        }
++        let scenarios = doc["scenarios"]
++            .as_array()
++            .filter(|s| (1..=MAX_SCENARIOS).contains(&s.len()))
++            .ok_or_else(|| invalid("invalid JSON scenario array"))?;
++        let default = doc["scenarioDefaultLanguage"]
++            .as_str()
++            .and_then(language_index)
++            .ok_or_else(|| invalid("invalid default language"))?;
++        let languages: Vec<usize> = if let Some(list) = doc.get("chunkSupportedLanguages") {
++            list.as_array()
++                .ok_or_else(|| invalid("invalid chunk language list"))?
++                .iter()
++                .map(|l| {
++                    l.as_str()
++                        .and_then(language_index)
++                        .ok_or_else(|| invalid("invalid language code"))
++                })
++                .collect::<Result<_>>()?
++        } else {
++            let chunk_default = doc["chunkDefaultLanguage"]
++                .as_str()
++                .and_then(language_index)
++                .unwrap_or(default);
++            let mut langs = vec![chunk_default];
++            for (i, language) in SCENARIO_LANGUAGES.iter().enumerate() {
++                if i != chunk_default && scenarios.iter().any(|s| s.get(*language).is_some()) {
++                    langs.push(i);
++                }
++            }
++            langs
++        };
++        let supported = languages.iter().fold(0, |a, &i| a | language_bit(i));
++        if languages.is_empty() || supported.count_ones() as usize != languages.len() {
++            return Err(invalid("empty or duplicate chunk languages"));
++        }
++        let dat = super::chunk_dat(
++            "000000000000000000000000000000000000",
++            &vec![Vec::new(); n as usize],
++            &[],
++            true,
++        );
++        let mut header = dat[..256].to_vec();
++        let mut tables: [Vec<u8>; 7] = std::array::from_fn(|i| {
++            let p = le32(&dat, 0xc0 + i * 8) as usize;
++            dat[p..p + le32(&dat, 0xc4 + i * 8) as usize].to_vec()
++        });
++        let mut ids = Vec::new();
++        let mut members = Vec::new();
++        let mut masks = vec![0; n as usize];
++        for (j, &i) in languages.iter().enumerate() {
++            let chunk = ((j + 1) as u16).min(n - 1);
++            let name = format!(
++                "playgo-languages/{:02}-{}.bin",
++                j + 1,
++                SCENARIO_LANGUAGES[i]
++            );
++            ids.push((flt::hash_path(&name), chunk));
++            members.push(name);
++            masks[chunk as usize] |= language_bit(i);
++        }
++        for (row, mask) in tables[0].as_chunks_mut::<32>().0.iter_mut().zip(masks) {
++            put64(row, 0x10, if mask == 0 { supported } else { mask });
++        }
++        let mut attrs = Vec::new();
++        let mut lists = Vec::new();
++        let mut labels = Vec::new();
++        for id in 0..scenarios.len() {
++            let s = scenarios
++                .iter()
++                .find(|s| s["id"].as_u64() == Some(id as u64))
++                .ok_or_else(|| invalid("missing scenario ID"))?;
++            if s["type"].as_str() != Some("playmode") {
++                return Err(invalid(
++                    "a non-playmode scenario needs its binary source layout",
++                ));
++            }
++            let name = s
++                .get(SCENARIO_LANGUAGES[default])
++                .and_then(|l| l["title"].as_str())
++                .map(str::to_owned)
++                .unwrap_or_else(|| format!("Scenario #{id}"));
++            let mut row = [0; 32];
++            row[0] = 0x21;
++            put16(&mut row, 0x14, n);
++            put16(&mut row, 0x16, n);
++            put32(&mut row, 0x18, lists.len() as u32);
++            put32(&mut row, 0x1c, labels.len() as u32);
++            for k in 0..n {
++                lists.extend(k.to_le_bytes());
++            }
++            labels.extend(name.bytes());
++            labels.push(0);
++            attrs.extend(row);
++        }
++        tables[4] = attrs;
++        tables[5] = lists;
++        tables[6] = labels;
++        put16(&mut header, 0xe, scenarios.len() as u16);
++        if let Some(id) = doc["scenarioDefaultId"]
++            .as_u64()
++            .filter(|i| *i < scenarios.len() as u64)
++        {
++            put16(&mut header, 0x14, id as u16);
++        }
++        ids.sort_unstable_by_key(|e| e.0);
++        let layout = Self::parse(
++            &serialize(header, &tables),
++            &hash_table(&ids),
++            &ficm(&ids),
++            Some(&bytes),
++        )?;
++        Ok((layout, members))
++    }
++
++    /// A language payload intentionally placed by this profile. Other generated leftovers stay out.
++    pub fn owns_language_file(&self, path: &str) -> bool {
++        path.split_once('/')
++            .is_some_and(|(root, _)| root.eq_ignore_ascii_case("playgo-languages"))
++            && self.mapped(self.hash(path)).is_some()
++    }
++
++    pub fn has_file_assignments(&self) -> bool {
++        self.chunk_count() == 1 || self.map.iter().any(|e| e.1 != 0)
++    }
++
++    pub fn scenario_count(&self) -> usize {
++        self.scenarios.len()
++    }
++
++    pub fn chunk_count(&self) -> u16 {
++        self.chunks.len() as u16
++    }
++    pub fn parse(
++        chunk: &[u8],
++        hashes: &[u8],
++        ficm: &[u8],
++        scenario_json: Option<&[u8]>,
++    ) -> Result<Self> {
++        if chunk.len() < 0x100
++            || &chunk[..8] != b"plgx\0\x10\0\0"
++            || le32(chunk, 0x10) as usize != chunk.len()
++        {
++            return Err(invalid("invalid playgo-chunk.dat header"));
++        }
++        let n = le16(chunk, 0xa) as usize;
++        let ns = le16(chunk, 0xe) as usize;
++        if !(1..=MAX_SOURCE_CHUNKS).contains(&n)
++            || !(1..=MAX_SCENARIOS).contains(&ns)
++            || le16(chunk, 8) != 1
++        {
++            return Err(invalid("unsupported image, chunk or scenario count"));
++        }
++        let mut tables: [Vec<u8>; 7] = Default::default();
++        let mut end = 0x100;
++        for (i, t) in tables.iter_mut().enumerate() {
++            let start = le32(chunk, 0xc0 + i * 8) as usize;
++            let size = le32(chunk, 0xc4 + i * 8) as usize;
++            if start < end
++                || !start.is_multiple_of(16)
++                || size > chunk.len().saturating_sub(start)
++                || start > chunk.len()
++            {
++                return Err(invalid("section outside playgo-chunk.dat or overlapping"));
++            }
++            end = start + size;
++            *t = chunk[start..end].to_vec();
++        }
++        if tables[0].len() != 32 * n
++            || !tables[1].len().is_multiple_of(4)
++            || tables[3].len() != 16 * le16(chunk, 0x20) as usize
++            || tables[4].len() != 32 * ns
++            || !tables[5].len().is_multiple_of(2)
++        {
++            return Err(invalid("inconsistent table lengths"));
++        }
++        let mut chunks = Vec::with_capacity(n);
++        for row in tables[0].as_chunks::<32>().0.iter() {
++            let start = le32(row, 0x18) as usize;
++            let count = le32(row, 4) as usize;
++            let references = tables[1]
++                .get(start..)
++                .filter(|_| start.is_multiple_of(4))
++                .and_then(|b| b.get(..count.checked_mul(4)?))
++                .ok_or_else(|| invalid("invalid chunk extent list"))?;
++            if references
++                .as_chunks::<4>()
++                .0
++                .iter()
++                .any(|b| le32(b, 0) as usize >= tables[3].len() / 16)
++            {
++                return Err(invalid("unknown extent"));
++            }
++            chunks.push(Chunk {
++                name: label(&tables[2], le32(row, 0x1c))?,
++                mask: le64(row, 0x10),
++                flag: row[0],
++                locus: row[2],
++                disps: le16(row, 8),
++            });
++        }
++        let mut scenarios = Vec::with_capacity(ns);
++        for row in tables[4].as_chunks::<32>().0.iter() {
++            let start = le32(row, 0x18) as usize;
++            let initial = le16(row, 0x14) as usize;
++            let count = le16(row, 0x16) as usize;
++            let list = tables[5]
++                .get(start..)
++                .filter(|_| start.is_multiple_of(2) && initial <= count && count <= n)
++                .and_then(|b| b.get(..count * 2))
++                .ok_or_else(|| invalid("invalid scenario chunk list"))?;
++            let ids: Vec<u16> = list.as_chunks::<2>().0.iter().map(|b| le16(b, 0)).collect();
++            let mut seen = HashSet::new();
++            if ids.iter().any(|&k| k as usize >= n || !seen.insert(k)) {
++                return Err(invalid("invalid or repeated scenario chunk"));
++            }
++            scenarios.push(Scenario {
++                name: label(&tables[6], le32(row, 0x1c))?,
++                binary_type: row[0],
++                initial,
++                ids,
++                kind: "playmode".into(),
++            });
++        }
++        if hashes.len() < 0x38
++            || le32(hashes, 0) != 1
++            || le32(hashes, 8) != 0x38
++            || &hashes[0x18..0x1c] != b"\x7fFLT"
++            || ficm.len() < 16
++            || le32(ficm, 0) != 1
++            || le32(ficm, 8) != 16
++        {
++            return Err(invalid("invalid hash or FICM header"));
++        }
++        let files = le32(hashes, 0x24) as u64;
++        if hashes.len() as u64 != 0x38 + 8 * files
++            || u64::from(le32(hashes, 12)) != 8 * files
++            || ficm.len() as u64 != 16 + 2 * files
++            || u64::from(le32(ficm, 12)) != 2 * files
++        {
++            return Err(invalid("hash and FICM entry counts disagree"));
++        }
++        let mut map = Vec::with_capacity(files as usize);
++        for (hash, id) in hashes[0x38..]
++            .as_chunks::<8>()
++            .0
++            .iter()
++            .zip(ficm[16..].as_chunks::<2>().0.iter())
++        {
++            let (h, k) = (le64(hash, 0), le16(id, 0));
++            if k as usize >= n || map.last().is_some_and(|&(previous, _)| previous >= h) {
++                return Err(invalid("unsorted hash table or invalid file chunk id"));
++            }
++            map.push((h, k));
++        }
++        // Source physical spans are validated above and never copied into the output image.
++        tables[1] = Vec::new();
++        tables[3] = Vec::new();
++        let mut layout = Self {
++            header: chunk[..256].try_into().unwrap(),
++            tables,
++            seed: le64(hashes, 0x28),
++            key: le64(hashes, 0x30),
++            map,
++            chunks,
++            scenarios,
++            default_scenario: 0,
++            default_language: 1,
++            language_mask: u64::MAX,
++            scenario_json: Vec::new(),
++        };
++        layout.set_scenario_json(scenario_json)?;
++        Ok(layout)
++    }
++
++    fn set_scenario_json(&mut self, input: Option<&[u8]>) -> Result<()> {
++        let bytes = if let Some(raw) = input {
++            raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw).to_vec()
++        } else {
++            let mask = self.chunks.iter().fold(0, |acc, c| acc | c.mask);
++            let mut languages: Vec<_> = SCENARIO_LANGUAGES
++                .iter()
++                .enumerate()
++                .filter(|(i, _)| mask & language_bit(*i) != 0)
++                .map(|(_, l)| *l)
++                .collect();
++            if languages.is_empty() {
++                languages.push("en-US");
++            }
++            let default = if languages.contains(&"en-US") {
++                "en-US"
++            } else {
++                languages[0]
++            };
++            let scenarios: Vec<_> = self
++                .scenarios
++                .iter()
++                .enumerate()
++                .map(|(id, s)| {
++                    let mut v = json!({"id":id,"type":"playmode"});
++                    for l in &languages {
++                        v[*l] = json!({"title":s.name,"description":s.name});
++                    }
++                    v
++                })
++                .collect();
++            serde_json::to_vec(&json!({"scenarioCount":scenarios.len(),"scenarioDefaultId":0,"scenarioDefaultLanguage":default,
++                "chunkDefaultLanguage":default,"chunkSupportedLanguages":languages,"scenarios":scenarios})).map_err(|_|invalid("cannot encode scenario JSON"))?
++        };
++        let doc: Value = serde_json::from_slice(&bytes)
++            .map_err(|e| invalid(&format!("invalid playgo-scenario.json: {e}")))?;
++        let count = self.scenarios.len();
++        if doc["scenarioCount"].as_u64() != Some(count as u64) {
++            return Err(invalid("JSON and binary scenario counts differ"));
++        }
++        self.default_scenario = doc["scenarioDefaultId"]
++            .as_u64()
++            .filter(|v| *v < count as u64)
++            .ok_or_else(|| invalid("invalid default scenario ID"))?
++            as usize;
++        let fallback = doc["scenarioDefaultLanguage"]
++            .as_str()
++            .and_then(language_index)
++            .ok_or_else(|| invalid("unsupported scenario default language"))?;
++        self.default_language = match doc.get("chunkDefaultLanguage") {
++            Some(v) => v
++                .as_str()
++                .and_then(language_index)
++                .ok_or_else(|| invalid("unsupported chunk default language"))?,
++            None => fallback,
++        };
++        self.language_mask = if let Some(langs) = doc.get("chunkSupportedLanguages") {
++            let mut mask = 0;
++            for l in langs
++                .as_array()
++                .ok_or_else(|| invalid("invalid chunkSupportedLanguages"))?
++            {
++                let index = l
++                    .as_str()
++                    .and_then(language_index)
++                    .ok_or_else(|| invalid("unknown chunk language"))?;
++                mask |= language_bit(index);
++            }
++            if mask & language_bit(self.default_language) == 0 {
++                return Err(invalid("default chunk language is not supported"));
++            }
++            mask
++        } else {
++            self.chunks.iter().fold(0, |v, c| v | c.mask)
++        };
++        let values = doc["scenarios"]
++            .as_array()
++            .filter(|s| s.len() == count)
++            .ok_or_else(|| invalid("invalid JSON scenario array"))?;
++        let mut seen = HashSet::new();
++        for value in values {
++            let id = value["id"]
++                .as_u64()
++                .filter(|id| *id < count as u64 && seen.insert(*id))
++                .ok_or_else(|| invalid("invalid JSON scenario ID"))?;
++            let kind = value["type"]
++                .as_str()
++                .filter(|k| {
++                    !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
++                })
++                .ok_or_else(|| invalid("invalid scenario type"))?;
++            self.scenarios[id as usize].kind = kind.into();
++        }
++        self.scenario_json = bytes;
++        Ok(())
++    }
++
++    fn hash(&self, path: &str) -> u64 {
++        flt::hash_with_seeds(
++            path.trim_start_matches('/').to_ascii_uppercase().as_bytes(),
++            self.seed,
++            self.key,
++        )
++    }
++    fn mapped(&self, hash: u64) -> Option<u16> {
++        self.map
++            .binary_search_by_key(&hash, |e| e.0)
++            .ok()
++            .map(|i| self.map[i].1)
++    }
++    pub(super) fn build(
++        self: &Arc<Self>,
++        content_id: &str,
++        files: &[(String, u64, u64)],
++        end: u64,
++    ) -> Result<PlayGo> {
++        if content_id.len() != 36 || end == 0 {
++            return format_err("invalid PlayGo content id or image size");
++        }
++        let mut entries = Vec::with_capacity(files.len());
++        let mut events = Vec::with_capacity(files.len() * 2);
++        for (path, at, size) in files {
++            let h = self.hash(path);
++            let k = self
++                .mapped(h)
++                .or_else(|| {
++                    let (stem, ext) = path.rsplit_once('.')?;
++                    ext.eq_ignore_ascii_case("png")
++                        .then(|| self.mapped(self.hash(&format!("{stem}.dds"))))
++                        .flatten()
++                })
++                .unwrap_or(0);
++            entries.push((h, k));
++            if *size != 0 {
++                let stop = at
++                    .checked_add(*size)
++                    .filter(|s| *s <= end)
++                    .ok_or_else(|| invalid("file extent outside new image"))?;
++                events.push((at / BLOCK * BLOCK, k, 1i32));
++                events.push((stop.saturating_add(BLOCK - 1) / BLOCK * BLOCK, k, -1));
++            }
++        }
++        entries.sort_unstable_by_key(|e| e.0);
++        if entries.windows(2).any(|p| p[0].0 == p[1].0) {
++            return Err(invalid("two output paths have the same PlayGo hash"));
++        }
++        // The filesystem's own header and trailing metadata must be available at the initial
++        // chunk, including a block they share with the first or last packed game file.
++        let mut used = files.iter().filter(|(_, _, size)| *size != 0);
++        if let Some((_, start, size)) = used.next() {
++            let (first, last) = used.fold((*start, *start + *size), |(lo, hi), (_, at, len)| {
++                (lo.min(*at), hi.max(*at + *len))
++            });
++            if first > 0 {
++                events.push((0, 0, 1));
++                events.push((first.div_ceil(BLOCK) * BLOCK, 0, -1));
++            }
++            if last < end {
++                events.push((last / BLOCK * BLOCK, 0, 1));
++                events.push((end, 0, -1));
++            }
++        }
++        events.sort_unstable();
++        let mut active = BTreeMap::<u16, i32>::new();
++        let mut chunks = vec![Vec::<u32>::new(); self.chunks.len()];
++        let mut extents = Vec::<(u64, u64)>::new();
++        let mut previous_owners = Vec::<u16>::new();
++        let mut pos = 0;
++        let mut events = events.into_iter().peekable();
++        while pos < end {
++            while let Some(&(_, k, delta)) = events.peek().filter(|e| e.0 == pos) {
++                *active.entry(k).or_default() += delta;
++                if active[&k] == 0 {
++                    active.remove(&k);
++                }
++                events.next();
++            }
++            let next = events.peek().map_or(end, |e| e.0.min(end));
++            let owners: Vec<_> = if active.is_empty() {
++                vec![0]
++            } else {
++                active.keys().copied().collect()
++            };
++            if owners == previous_owners {
++                extents.last_mut().unwrap().1 += next - pos;
++            } else {
++                if extents.len() >= u16::MAX as usize {
++                    return Err(invalid("new image exceeds 65535 PlayGo extents"));
++                }
++                for k in &owners {
++                    chunks[*k as usize].push(extents.len() as u32);
++                }
++                extents.push((pos, next - pos));
++                previous_owners = owners;
++            }
++            pos = next;
++        }
++        let mut tables = self.tables.clone();
++        let mut list = Vec::new();
++        tables[3].clear();
++        for (row, owned) in tables[0].as_chunks_mut::<32>().0.iter_mut().zip(&chunks) {
++            put32(row, 4, owned.len() as u32);
++            put32(row, 0x18, list.len() as u32);
++            for m in owned {
++                list.extend(m.to_le_bytes());
++            }
++        }
++        tables[1] = list;
++        for &(start, size) in &extents {
++            tables[3].extend(start.to_le_bytes());
++            tables[3].extend(size.to_le_bytes());
++        }
++        let mut dat = self.header.to_vec();
++        dat[0x40..0x40 + 36].copy_from_slice(content_id.as_bytes());
++        put16(&mut dat, 0x20, extents.len() as u16);
++        let dat = serialize(dat, &tables);
++        let mut hashes = hash_table(&entries);
++        put64(&mut hashes, 0x28, self.seed);
++        put64(&mut hashes, 0x30, self.key);
++        Ok(PlayGo {
++            layout: Some(self.clone()),
++            chunk_dat: dat,
++            hash_table: hashes,
++            ficm: ficm(&entries),
++            chunks,
++            mchunks: extents,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const ID: &str = "UP0000-PPSA01234_00-TESTGAME00000000";
++    #[test]
++    fn seeded_file_map_rebuilds_shared_extents_and_keeps_scenarios() {
++        let scenario=br#"{"scenarioCount":2,"scenarioDefaultId":1,"scenarioDefaultLanguage":"ru-RU","chunkDefaultLanguage":"ru-RU","chunkSupportedLanguages":["en-US","ru-RU"],"scenarios":[{"id":0,"type":"playmode","ru-RU":{"title":"A & B"}},{"id":1,"type":"playmode","ru-RU":{"title":"Second"}}]}"#;
++        let (mut src, _) = SourceLayout::fallback(300, Some(scenario), "en-US", None).unwrap();
++        let list = le32(&src.tables[4], 0x18) as usize;
++        put16(&mut src.tables[5], list, 2);
++        put16(&mut src.tables[5], list + 4, 0);
++        put16(&mut src.tables[4], 0x14, 2);
++        let dat = serialize(src.header.to_vec(), &src.tables);
++        let (seed, key) = (1234, 5678);
++        let paths = [("a.bin", 2), ("b.bin", 1), ("icon.dds", 299)];
++        let mut hashes: Vec<_> = paths
++            .into_iter()
++            .map(|(p, id)| {
++                (
++                    flt::hash_with_seeds(p.to_ascii_uppercase().as_bytes(), seed, key),
++                    id,
++                )
++            })
++            .collect();
++        hashes.sort_unstable();
++        let mut ht = hash_table(&hashes);
++        put64(&mut ht, 0x28, seed);
++        put64(&mut ht, 0x30, key);
++        let input =
++            Arc::new(SourceLayout::parse(&dat, &ht, &ficm(&hashes), Some(scenario)).unwrap());
++        let output = input
++            .build(
++                ID,
++                &[
++                    ("a.bin".into(), BLOCK, 10),
++                    ("b.bin".into(), BLOCK + 10, 10),
++                    ("icon.png".into(), 2 * BLOCK, BLOCK),
++                ],
++                4 * BLOCK,
++            )
++            .unwrap();
++        assert!(output.chunks[1]
++            .iter()
++            .any(|m| output.chunks[2].contains(m)));
++        assert_eq!(output.mchunks.iter().map(|m| m.1).sum::<u64>(), 4 * BLOCK);
++        assert_eq!(output.chunk_size(299), BLOCK);
++        let layout = SourceLayout::parse(
++            &output.chunk_dat,
++            &output.hash_table,
++            &output.ficm,
++            Some(scenario),
++        )
++        .unwrap();
++        assert_eq!(layout.mapped(layout.hash("icon.png")), Some(299));
++        assert_eq!(layout.mapped(layout.hash("a.bin")), Some(2));
++        assert_eq!(layout.scenarios[0].initial, 2);
++        assert_eq!(&layout.scenarios[0].ids[..3], &[2, 1, 0]);
++        assert_eq!(layout.scenarios[0].name, "A & B");
++        assert_eq!(layout.chunks[2].mask, language_bit(8));
++        assert_eq!(layout.default_scenario, 1);
++        assert_eq!(layout.default_language, 8);
++        let mut bad = output.ficm;
++        put16(&mut bad, 16, 300);
++        assert!(
++            SourceLayout::parse(&output.chunk_dat, &output.hash_table, &bad, Some(scenario))
++                .is_err()
++        );
++    }
++}
+diff --git a/ps5upload-fpkg/src/si.rs b/ps5upload-fpkg/src/si.rs
+index 6961c50a27259788dee8402f92d6039718997603..a44543bf2803f676a21ace0d4232ee297aeec1c3 100644
+--- a/ps5upload-fpkg/src/si.rs
++++ b/ps5upload-fpkg/src/si.rs
+@@ -13,6 +13,7 @@ pub struct Member {
+     /// Absolute offset of the member's bytes in the package.
+     pub offset: u64,
+     pub size: u64,
++    pub crc32: u32,
+ }
+ 
+ pub struct Si {
+@@ -29,10 +30,9 @@ pub fn read(file: &mut PkgFile) -> Result<Option<Si>> {
+     let tail_len = total.min(EOCD_LEN as u64 + 0xFFFF);
+     let tail_start = total - tail_len;
+     let tail = file.read_at(tail_start, tail_len as usize)?;
+-    let Some(rel) = (0..=tail.len() - EOCD_LEN)
+-        .rev()
+-        .find(|&i| le32(&tail, i) == EOCD_SIG)
+-    else {
++    let Some(rel) = (0..=tail.len() - EOCD_LEN).rev().find(|&i| {
++        le32(&tail, i) == EOCD_SIG && i + EOCD_LEN + usize::from(le16(&tail, i + 20)) == tail.len()
++    }) else {
+         return Ok(None);
+     };
+     let entries = le16(&tail, rel + 10) as usize;
+@@ -44,38 +44,110 @@ pub fn read(file: &mut PkgFile) -> Result<Option<Si>> {
+     }
+     let cd_abs = eocd - cd_size;
+     let zip_start = cd_abs - cd_off;
++    // Only metadata belongs in the SI directory. Bound it before any on-disk length allocates.
++    if le32(&tail, rel + 4) != 0
++        || usize::from(le16(&tail, rel + 8)) != entries
++        || cd_size < entries as u64 * 46
++        || cd_size > 16 << 20
++    {
++        return format_err("invalid SI central directory length or entry count");
++    }
+     let cd = file.read_at(cd_abs, cd_size as usize)?;
+-
+     let mut members = Vec::with_capacity(entries);
+-    let mut pos = 0usize;
++    let mut names = std::collections::HashSet::new();
++    let mut ranges = Vec::with_capacity(entries);
++    let mut pos = 0;
+     for _ in 0..entries {
+         if pos + 46 > cd.len() || le32(&cd, pos) != CENTRAL_SIG {
+             return format_err("SI central directory is malformed");
+         }
+-        let method = le16(&cd, pos + 10);
+-        let size = le32(&cd, pos + 24) as u64;
+-        let name_len = le16(&cd, pos + 28) as usize;
+-        let extra = le16(&cd, pos + 30) as usize;
+-        let comment = le16(&cd, pos + 32) as usize;
+-        let local = zip_start + le32(&cd, pos + 42) as u64;
+-        if pos + 46 + name_len > cd.len() {
+-            return format_err("SI central directory name out of range");
++        let h = &cd[pos..];
++        let flags = le16(h, 8);
++        let crc32 = le32(h, 16);
++        let size = u64::from(le32(h, 24));
++        let name_len = usize::from(le16(h, 28));
++        let len = 46 + name_len + usize::from(le16(h, 30)) + usize::from(le16(h, 32));
++        if len > h.len()
++            || le16(h, 10) != 0
++            || le16(h, 34) != 0
++            || flags & !0x0808 != 0
++            || u64::from(le32(h, 20)) != size
++        {
++            return format_err("invalid or unsupported STORED SI member");
+         }
+-        let name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]).into_owned();
+-        pos += 46 + name_len + extra + comment;
+-        if method != 0 {
+-            return format_err(format!("SI member {name} is not STORED"));
++        let raw_name = &h[46..46 + name_len];
++        let name = std::str::from_utf8(raw_name)
++            .map_err(|_| crate::Error::Format("invalid SI member name".into()))?;
++        if name.is_empty() || !names.insert(name) {
++            return format_err("empty or duplicate SI member name");
++        }
++        let local = zip_start + u64::from(le32(h, 42));
++        if cd_abs.saturating_sub(local) < 30 {
++            return format_err(format!(
++                "SI member {name} has an invalid local header offset"
++            ));
+         }
+         let lh = file.read_at(local, 30)?;
+-        if le32(&lh, 0) != LOCAL_SIG {
+-            return format_err(format!("SI member {name} has no local header"));
++        if le32(&lh, 0) != LOCAL_SIG
++            || le16(&lh, 6) != flags
++            || le16(&lh, 8) != 0
++            || usize::from(le16(&lh, 26)) != name_len
++            || file.read_at(local + 30, name_len)? != raw_name
++        {
++            return format_err(format!("SI member {name} has an inconsistent local header"));
++        }
++        let offset = local + 30 + name_len as u64 + u64::from(le16(&lh, 28));
++        if offset > cd_abs || size > cd_abs - offset {
++            return format_err(format!("SI member {name} exceeds its data region"));
++        }
++        let mut end = offset + size;
++        if flags & 8 == 0 {
++            if lh[14..26] != h[16..28] {
++                return format_err(format!(
++                    "SI member {name} has inconsistent checksum or length"
++                ));
++            }
++        } else {
++            let sign = file.read_at(end, 4)?;
++            let descriptor = end + if le32(&sign, 0) == 0x0807_4b50 { 4 } else { 0 };
++            end = descriptor + 12;
++            if end > cd_abs || file.read_at(descriptor, 12)? != h[16..28] {
++                return format_err(format!("SI member {name} has an incorrect data descriptor"));
++            }
+         }
+-        let offset = local + 30 + le16(&lh, 26) as u64 + le16(&lh, 28) as u64;
+-        members.push(Member { name, offset, size });
++        ranges.push((local, end));
++        members.push(Member {
++            name: name.into(),
++            offset,
++            size,
++            crc32,
++        });
++        pos += len;
++    }
++    ranges.sort_unstable();
++    if pos != cd.len() || ranges.windows(2).any(|p| p[0].1 > p[1].0) {
++        return format_err("overlapping SI members or incorrect directory length");
+     }
+     Ok(Some(Si { zip_start, members }))
+ }
+ 
++/// Hash a STORED member in bounded pieces.
++pub(crate) fn member_crc(
++    file: &mut PkgFile,
++    member: &Member,
++    advance: &mut dyn FnMut(u64) -> Result<()>,
++) -> Result<bool> {
++    let mut crc = crc32fast::Hasher::new();
++    let mut read = 0;
++    while read < member.size {
++        let len = (member.size - read).min(1024 * 1024);
++        crc.update(&file.read_at(member.offset + read, len as usize)?);
++        read += len;
++        advance(len)?;
++    }
++    Ok(crc.finalize() == member.crc32)
++}
++
+ /// CRC-32C of every 64 KiB block before the SI ZIP, little-endian.
+ pub fn chunk_crc_table(file: &mut PkgFile, zip_start: u64) -> Result<Vec<u8>> {
+     chunk_crc_table_controlled(file, zip_start, None)
+diff --git a/ps5upload-fpkg/src/stream.rs b/ps5upload-fpkg/src/stream.rs
+index 44251e3dd8aba9a0dc37bcaf2dbda41f84216067..03d92df9101b30bc235b525640b4f2c339c8cf5a 100644
+--- a/ps5upload-fpkg/src/stream.rs
++++ b/ps5upload-fpkg/src/stream.rs
+@@ -44,6 +44,7 @@ pub struct StreamRequest<'a> {
+     pub extras: &'a [cnt_write::ExtraEntry],
+     /// PlayGo chunks; see [`crate::playgo`].
+     pub playgo_chunks: u16,
++    pub playgo_layout: Option<&'a std::sync::Arc<crate::playgo::SourceLayout>>,
+     /// Compress the inner image with Kraken (see [`crate::kraken_image`]), spooling it where
+     /// this says. `None` stores it uncompressed.
+     pub kraken_spool: Option<KrakenSpool>,
+@@ -520,11 +521,12 @@ pub fn write_package(
+         }
+         None => plan.mount_files(),
+     };
+-    let playgo = crate::playgo::build(
++    let playgo = crate::playgo::build_for_request(
+         request.content_id,
+         &mount_files,
+         cnt_offset,
+         request.playgo_chunks,
++        request.playgo_layout,
+     )?;
+     let cnt = cnt_write::write(&CntParams {
+         content_id: request.content_id,
+diff --git a/ps5upload-fpkg/src/verify.rs b/ps5upload-fpkg/src/verify.rs
+index 83dba6227b73a5969fd5b38d3afc1d73fb16ef54..be8fb70c881e180f14a30388d46bd7a79c7c3133 100644
+--- a/ps5upload-fpkg/src/verify.rs
++++ b/ps5upload-fpkg/src/verify.rs
+@@ -343,6 +343,14 @@ pub fn verify_package(path: &Path, passcode: &str) -> Result<Report> {
+ 
+     match si::read(&mut file)? {
+         Some(s) => {
++            install_metadata(&mut file, &cnt, &s, &mut r)?;
++            for m in &s.members {
++                r.push(
++                    format!("si ZIP CRC-32 {}", m.name),
++                    si::member_crc(&mut file, m, &mut |_| Ok(()))?,
++                    "",
++                );
++            }
+             let crc_name = format!("config/{}/playgo-chunk.crc", cnt.content_id);
+             match s.members.iter().find(|m| m.name == crc_name) {
+                 Some(m) => {
+@@ -362,6 +370,40 @@ pub fn verify_package(path: &Path, passcode: &str) -> Result<Report> {
+     Ok(r)
+ }
+ 
++fn install_metadata(
++    file: &mut PkgFile,
++    cnt: &cnt::Cnt,
++    s: &si::Si,
++    report: &mut Report,
++) -> Result<()> {
++    report.push(
++        "si pfsimage.xml present",
++        s.members
++            .iter()
++            .any(|m| m.name == "common/etc/pfsimage.xml" && m.size != 0),
++        "",
++    );
++    let member = s
++        .members
++        .iter()
++        .find(|m| m.name == "common/etc/playgo-chunk.dat");
++    let mut equal = false;
++    if let (Some(m), Some(e)) = (member, cnt.entry(cnt::ids::PLAYGO_CHUNK)) {
++        let data = cnt.payload(e);
++        if m.size == data.len() as u64 && !data.is_empty() {
++            equal = true;
++            for (i, chunk) in data.chunks(1 << 20).enumerate() {
++                if file.read_at(m.offset + (i as u64) * (1 << 20), chunk.len())? != chunk {
++                    equal = false;
++                    break;
++                }
++            }
++        }
++    }
++    report.push("si playgo-chunk.dat matches the container", equal, "");
++    Ok(())
++}
++
+ /// Verify a package without holding it: every block is read and decrypted on demand, and
+ /// the data blocks are swept once against `imagedigs` instead of being kept. A 155 GB
+ /// package verifies in a few hundred megabytes this way, which is what the engine needs,
+@@ -487,6 +529,9 @@ pub fn verify_file_controlled(
+     if !fih.pfs_size.is_multiple_of(BLOCK) {
+         return format_err("outer image size is not a whole number of blocks");
+     }
++    if fih.pfs_offset + fih.pfs_size > file.len() {
++        return format_err("outer image extends beyond the package");
++    }
+     let count = fih.pfs_size / BLOCK;
+     let digests = match cnt.image_digests() {
+         Some(d) if d.len() as u64 == count => d,
+@@ -529,6 +574,9 @@ pub fn verify_file_controlled(
+     // blocks set bit 47, and the superblock is not encrypted at all.
+     let read_block = |file: &mut PkgFile, index: u64| -> Result<Vec<u8>> {
+         stop()?;
++        if index >= count {
++            return format_err("outer block reference is outside the image");
++        }
+         let raw = file.read_at(fih.pfs_offset + index * BLOCK, BLOCK as usize)?;
+         if index == sb_index {
+             return Ok(raw);
+@@ -553,6 +601,9 @@ pub fn verify_file_controlled(
+         "",
+     );
+     let nodes = outer::parse_dinodes(&table, superblock.dinode_count as u64);
++    if nodes.len() < 3 {
++        return format_err("the outer inode table is missing its root entries");
++    }
+     for (ino, node) in nodes.iter().enumerate() {
+         // The data blocks are checked by the sweep below; here it is the dinode's own
+         // records and every level of its indirect tables.
+@@ -596,6 +647,12 @@ pub fn verify_file_controlled(
+             .chain(std::iter::once(data..count))
+             .collect(),
+     };
++    let install = si::read(&mut file)?;
++    let sweep_bytes = sweep * BLOCK;
++    let work = sweep_bytes
++        + install.as_ref().filter(|_| seed.is_none()).map_or(0, |s| {
++            s.zip_start + s.members.iter().map(|m| m.size).sum::<u64>()
++        });
+     for run in runs {
+         let mut at = run.start;
+         while at < run.end {
+@@ -605,11 +662,11 @@ pub fn verify_file_controlled(
+             bad += failing_blocks(&raw, at, sb_index, xts.as_ref(), &digests);
+             at += n;
+             done += n;
+-            progress(done * BLOCK, sweep * BLOCK);
++            progress(done * BLOCK, work);
+         }
+     }
+     stop()?;
+-    progress(done * BLOCK, sweep * BLOCK);
++    progress(done * BLOCK, work);
+     r.push(
+         if plaintext_mode {
+             "outer blocks match their imagedigs entry"
+@@ -638,6 +695,9 @@ pub fn verify_file_controlled(
+         // The flat-path table hashes each uroot name to the inode its dirent records.
+         let flt = read_block(&mut file, nodes[1].direct[0].block as u64)?;
+         let count = crate::le32(&flt, 0x2C) as usize;
++        if count > flt.len().saturating_sub(0x40) / 16 {
++            return format_err("outer flat-path table has too many entries");
++        }
+         let mut checked = 0usize;
+         let mut ok = count > 0;
+         for entry in uroot.iter().filter(|d| !d.name.starts_with('.')) {
+@@ -660,22 +720,66 @@ pub fn verify_file_controlled(
+         );
+     }
+ 
+-    match si::read(&mut file)? {
++    match install {
+         Some(s) => {
++            let mut checked = sweep_bytes;
++            let mut advance = |bytes: u64| {
++                stop()?;
++                checked += bytes;
++                progress(checked, work);
++                Ok(())
++            };
++            if seed.is_none() {
++                install_metadata(&mut file, &cnt, &s, &mut r)?;
++                for m in &s.members {
++                    r.push(
++                        format!("si ZIP CRC-32 {}", m.name),
++                        si::member_crc(&mut file, m, &mut advance)?,
++                        "",
++                    );
++                }
++            }
+             let crc_name = format!("config/{}/playgo-chunk.crc", cnt.content_id);
+             match s.members.iter().find(|m| m.name == crc_name) {
+-                Some(m) => {
+-                    let stored = file.read_at(m.offset, m.size as usize)?;
+-                    // Sampled with the sweep: the whole table would read the package again.
+-                    let ok = match seed {
+-                        None => {
+-                            stored
+-                                == si::chunk_crc_table_controlled(&mut file, s.zip_start, cancel)?
+-                        }
+-                        Some(seed) => si::chunk_crc_sampled(&mut file, s.zip_start, &stored, seed)?,
++                Some(m) if m.size == s.zip_start.div_ceil(BLOCK) * 4 => {
++                    let batches = s.zip_start.div_ceil(si::CRC_BATCH * BLOCK);
++                    let picked: Box<dyn Iterator<Item = u64>> = match seed {
++                        Some(seed) => Box::new(crate::sample::pick(batches, seed, 128).into_iter()),
++                        None => Box::new(0..batches),
+                     };
+-                    r.push("si playgo-chunk.crc", ok, format!("{} bytes", m.size));
++                    let mut ok = true;
++                    let mut checked_batches = 0u64;
++                    for b in picked {
++                        checked_batches += 1;
++                        stop()?;
++                        let start = b * si::CRC_BATCH * BLOCK;
++                        let len = (s.zip_start - start).min(si::CRC_BATCH * BLOCK);
++                        let crcs = si::batch_crcs(&mut file, start, len)?;
++                        let stored =
++                            file.read_at(m.offset + b * si::CRC_BATCH * 4, crcs.len() * 4)?;
++                        ok &= crcs
++                            .iter()
++                            .zip(stored.as_chunks::<4>().0)
++                            .all(|(c, record)| c.to_le_bytes() == *record);
++                        if seed.is_none() {
++                            advance(len)?;
++                        }
++                    }
++                    r.push(
++                        "si playgo-chunk.crc",
++                        ok,
++                        format!(
++                            "{} bytes{}",
++                            m.size,
++                            if seed.is_some() {
++                                format!(" ({checked_batches} of {batches} batches sampled)")
++                            } else {
++                                String::new()
++                            }
++                        ),
++                    );
+                 }
++                Some(_) => r.push("si playgo-chunk.crc", false, "invalid table length"),
+                 None => r.push("si playgo-chunk.crc", false, format!("{crc_name} missing")),
+             }
+         }

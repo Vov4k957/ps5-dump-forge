@@ -1,5 +1,6 @@
 // The Queue's job list: one row per job, newest first.
 
+import { fix15Text } from "./fix15Text";
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import {
@@ -104,6 +105,7 @@ function targetKind(r: ConvertRequest): string {
 
 /** Its output's name; a peer's share root by the device's name; "Job N" before its request arrives. */
 export function jobName(job: Job, shown: (path: string) => string, fallback: (id: number) => string): string {
+  if (job.request?.check_package) return basename(job.request.source);
   if (job.request?.install) return basename(job.request.install);
   const out = job.request?.output;
   if (out === undefined) return fallback(job.id);
@@ -257,6 +259,7 @@ const JobCard = memo(function JobCard(props: { job: Job; fresh: boolean; dispatc
         {pack && job.request && <span className="tag lz4">{packTag(t, pack, job.request)}</span>}
         {edit && <span className="tag edit">{edit}</span>}
         {transfer && <span className="tag transfer">{t.transfer}</span>}
+        {job.request?.check_package && <span className="tag">{fix15Text().verify}</span>}
         {install && <span className="tag install">{installTag}</span>}
         {remote && (
           <span className="tag green" title={t.remoteTitle(remote.name)}>
@@ -423,6 +426,7 @@ function kindOfPath(path: string): string {
 function outputType(r: ConvertRequest | undefined, output: string): string {
   const R = msg().result;
   if (!r) return R.kinds[kindOfPath(output)] ?? kindOfPath(output);
+  if (r.check_package) return fix15Text().verify;
   if (r.install) return R.installed;
   if (r.transfer?.length) return R.transferred;
   if (r.extract?.length) return R.extracted;
@@ -468,6 +472,7 @@ function resultFacts(job: Job, report: JobReport, shown: (p: string) => string):
 
 function verifiedWord(report: JobReport): string {
   const R = msg().result;
+  if (report.verify?.mode === "format") return fix15Text().quick;
   if (report.verify) return report.verify.mode === "full" ? R.verifiedFull : R.verifiedFast;
   return report.checks.length > 0 ? R.verified : R.notVerified;
 }
@@ -632,7 +637,7 @@ function Crumbs({ job }: { job: Job }) {
 
 function verifiedTitle(t: T, r: JobReport): string {
   const n = r.checks.filter((c) => !sourceLine([c])).length;
-  if (!r.verify) return t.verifiedPlain(n);
+  if (!r.verify || r.verify.mode === "format") return t.verifiedPlain(n);
   return r.verify.mode === "full" ? t.verifiedFull(n) : t.verifiedFast(n);
 }
 

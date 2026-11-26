@@ -18,8 +18,11 @@
 //! PS4, with two PS5 differences: the mchunk count is the byte at `0x20`, and a chunk's
 //! mchunk list is `u32` entries. Every table is 16-byte aligned.
 
+mod layout;
 use crate::flt;
 use crate::{format_err, Result, BLOCK};
+pub use layout::SourceLayout;
+use std::sync::Arc;
 
 /// The chunk count a build uses unless told otherwise.
 pub const DEFAULT_CHUNKS: u16 = 1;
@@ -61,6 +64,7 @@ pub fn source_languages(chunk_dat: &[u8]) -> Option<Vec<&'static str>> {
 /// The three tables, and the map the install manifest repeats.
 #[derive(Debug, Clone)]
 pub struct PlayGo {
+    pub(crate) layout: Option<Arc<SourceLayout>>,
     pub chunk_dat: Vec<u8>,
     pub hash_table: Vec<u8>,
     pub ficm: Vec<u8>,
@@ -145,12 +149,26 @@ pub fn build(
     entries.sort_by_key(|(hash, _)| *hash);
 
     Ok(PlayGo {
+        layout: None,
         chunk_dat: chunk_dat(content_id, &chunks, &mchunks, n > 1),
         hash_table: hash_table(&entries),
         ficm: ficm(&entries),
         chunks,
         mchunks,
     })
+}
+
+pub(crate) fn build_for_request(
+    content_id: &str,
+    files: &[(String, u64, u64)],
+    cnt_offset: u64,
+    count: u16,
+    layout: Option<&Arc<SourceLayout>>,
+) -> Result<PlayGo> {
+    match layout {
+        Some(layout) => layout.build(content_id, files, cnt_offset),
+        None => build(content_id, files, cnt_offset, count),
+    }
 }
 
 fn put16(d: &mut [u8], at: usize, v: u16) {

@@ -566,6 +566,7 @@ pub(crate) fn summary(files: &[SourceFile], mode: Mode) -> VerifySummary {
 fn summary_line(s: &VerifySummary) -> String {
     let (checked, total) = (shown(s.checked_bytes), shown(s.total_bytes));
     match s.mode {
+        VerifyMode::Format => "verify: package structure".to_string(),
         VerifyMode::Full => format!("verify: full, {checked} of {total}"),
         VerifyMode::Fast => format!(
             "verify: fast, {checked} of {total} in {} samples (seed {}), policy {POLICY}",

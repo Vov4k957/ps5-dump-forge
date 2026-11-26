@@ -310,15 +310,27 @@ pub(crate) fn prepare(
     ctx: &Ctx,
 ) -> anyhow::Result<Prepared> {
     let mut findings = combinations(req);
-    let target = packing(req);
-    let rt = runtime_of(tree.as_mut());
-    let ampr = imports_ampr(tree.as_mut());
     if req.lz4 == Some(Lz4Mode::Unpack) && !packs.packed {
         ctx.log("unpack LZ4: nothing to unpack, the source holds no LZ4 packs");
     }
     if req.zstd_unpack && !packs.zstd_unpacked {
         findings.push("zstd unpack: the source holds no zstd packs (ampr_zstd.index)".into());
     }
+    if req.format == Format::Pkg
+        && req
+            .package_metadata
+            .as_ref()
+            .is_some_and(|m| m.plain_assets)
+    {
+        return Ok(Prepared {
+            tree,
+            findings,
+            pack: None,
+        });
+    }
+    let target = packing(req);
+    let rt = runtime_of(tree.as_mut());
+    let ampr = imports_ampr(tree.as_mut());
     if target && req.lz4_runtime != Lz4Runtime::Ng {
         findings.push(
             "LZ4 packs get the ampr-emu-ng runtime (ng): ampr_emu is no longer bundled".into(),

@@ -40,6 +40,8 @@ mod metadata;
 pub mod net;
 mod nfs;
 mod package;
+mod package_check;
+mod package_metadata;
 mod portable;
 mod prefetch;
 mod preflight;
@@ -167,6 +169,44 @@ pub struct MetadataRecovery {
     pub original_runtime: bool,
 }
 
+/// Standalone checks of a finalized package. The passcode is never included in job state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageCheck {
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default, skip_serializing)]
+    pub passcode: Option<ArchivePassword>,
+}
+
+/// Validate the original keystone and use source metadata when packaging an application.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PackageMetadata {
+    #[serde(default)]
+    pub playgo_chunks: Option<u16>,
+    /// An explicit list replaces the source chunk map, as in the fix15 APP profile.
+    #[serde(default)]
+    pub playgo_languages: Option<String>,
+    #[serde(default)]
+    pub sdk_major: Option<u8>,
+    /// Package an unpacked source without the AMPR index and emulator overrides.
+    pub plain_assets: bool,
+    /// Supply empty UDS containers for missing or invalid archives with a valid binding.
+    pub empty_uds: bool,
+}
+
+impl Default for PackageMetadata {
+    fn default() -> Self {
+        Self {
+            playgo_chunks: None,
+            playgo_languages: None,
+            sdk_major: None,
+            plain_assets: true,
+            empty_uds: true,
+        }
+    }
+}
+
 /// One conversion: any readable source to one target format.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConvertRequest {
@@ -235,6 +275,12 @@ pub struct ConvertRequest {
     /// A `.pkg` on any device to hand to the PS5's installer (an install job when set).
     #[serde(default)]
     pub install: Option<PathBuf>,
+    /// Inspect the existing local package in `source`, using no output path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_package: Option<PackageCheck>,
+    /// Source-metadata preparation for a conversion to `.pkg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_metadata: Option<PackageMetadata>,
     /// Edit's switch: restore the source's `sce_sys` metadata from Sony's update server, with
     /// [`Self::edits`] as one edit job. Needs the internet.
     #[serde(default)]
@@ -359,6 +405,8 @@ pub struct JobReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VerifyMode {
+    /// A read-only structure check without a data sweep.
+    Format,
     /// Small files whole, a seeded sample of the slices of larger ones.
     Fast,
     /// Every byte.

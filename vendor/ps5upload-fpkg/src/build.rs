@@ -54,6 +54,8 @@ pub struct BuildRequest {
     pub firmware: Option<String>,
     /// PlayGo chunks (1 through 255). `PS5UPLOAD_FPKG_CHUNKS` overrides the default.
     pub playgo_chunks: u16,
+    /// Logical source layout. Physical byte ranges are recalculated for the output image.
+    pub playgo_layout: Option<std::sync::Arc<crate::playgo::SourceLayout>>,
     /// Lay the inner image out as Sony's packages are, block by block, Kraken-compressed (see
     /// [`crate::kraken_image`]). On by default: retail games have played from it on a FW 5.10
     /// console (Spider-Man 2 stored, Minecraft compressed). `PS5UPLOAD_FPKG_KRAKEN_STORE=1`
@@ -88,6 +90,8 @@ pub struct BuildRequest {
     /// The scan reads up to 16 MiB of the module plus its dynamic segment, which is slow from a
     /// source that decodes as it reads (an archive). `None` (every constructor) scans, once.
     pub imports_ampr: Option<bool>,
+    /// Maintain the runtime's file index when building an unpacked source.
+    pub generate_ampr_index: bool,
 }
 
 /// The game as the build reads it, made from the source as it was opened, or why it can't be.
@@ -120,6 +124,7 @@ impl BuildRequest {
             image_mode: image_mode_from_env(),
             firmware: firmware_from_env(),
             playgo_chunks: chunks_from_env(),
+            playgo_layout: None,
             kraken: !matches!(
                 std::env::var("PS5UPLOAD_FPKG_KRAKEN").as_deref(),
                 Ok("0") | Ok("false")
@@ -133,6 +138,7 @@ impl BuildRequest {
             threads: None,
             env_overrides: true,
             imports_ampr: None,
+            generate_ampr_index: true,
         }
     }
 
@@ -158,6 +164,7 @@ impl BuildRequest {
             image_mode: crate::ImageMode::PlaintextNoAuth,
             firmware: None,
             playgo_chunks: crate::playgo::DEFAULT_CHUNKS,
+            playgo_layout: None,
             kraken: true,
             level: crate::kraken::Level::Balanced,
             language: None,
@@ -165,6 +172,7 @@ impl BuildRequest {
             threads: None,
             env_overrides: false,
             imports_ampr: None,
+            generate_ampr_index: true,
         }
     }
 }
@@ -655,6 +663,14 @@ fn prepare_with(
     // Leftovers of an earlier build stay out of this one (see `sdk_rules`).
     let before = files.len();
     files.retain(|f| match sdk_rules::excluded(&f.path) {
+        Some(_)
+            if request
+                .playgo_layout
+                .as_ref()
+                .is_some_and(|layout| layout.owns_language_file(&f.path)) =>
+        {
+            true
+        }
         Some(why) => {
             progress(&format!("leaving out {} ({why})", f.path));
             false
@@ -671,6 +687,9 @@ fn prepare_with(
     check_cancel(control)?;
     let warnings: Vec<String> = readiness
         .warnings()
+        .filter(|c| {
+            request.generate_ampr_index || c.name != "ampr_emu.index for a libSceAmpr title"
+        })
         .map(|c| format!("{}: {}", c.name, c.detail))
         .collect();
     let source_param =
@@ -797,8 +816,13 @@ fn prepare_with(
         .filter(|f| f.path != PARAM_JSON)
         .map(|f| f.size)
         .sum();
-    let param_json = match sdk_rules::size_class_rewrite(&param_json, unpacked, files.len() as u64)
-    {
+    // The source-layout profile already selected the 2.79 size class. Stock DF otherwise uses the newer level-3 rules.
+    let size_class = if request.playgo_layout.is_some() {
+        Ok(None)
+    } else {
+        sdk_rules::size_class_rewrite(&param_json, unpacked, files.len() as u64)
+    };
+    let param_json = match size_class {
         Ok(Some((rewritten, what))) => {
             progress(&format!("size class: {what}"));
             rewritten
@@ -913,10 +937,12 @@ fn prepare_with(
             g.default
         ));
     }
-    extras.push(cnt_write::playgo_scenario_extra(
-        request.language.as_deref(),
-        game_languages.as_ref(),
-    ));
+    let mut scenario =
+        cnt_write::playgo_scenario_extra(request.language.as_deref(), game_languages.as_ref());
+    if let Some(layout) = &request.playgo_layout {
+        scenario.data.clone_from(&layout.scenario_json);
+    }
+    extras.push(scenario);
     // What the container now carries, the image leaves out (see `CONTAINER_ONLY`).
     let mut carried: std::collections::HashSet<&str> = cnt_write::PRESENTATION
         .iter()
@@ -977,7 +1003,7 @@ fn prepare_with(
         progress(&format!(
             "keeping the {packs}-packed game's {AMPR_INDEX}: it has to match the packs"
         ));
-    } else if dump_index || readiness.imports_ampr {
+    } else if request.generate_ampr_index && (dump_index || readiness.imports_ampr) {
         files.retain(|f| !f.path.eq_ignore_ascii_case(AMPR_INDEX));
         let mut listed: Vec<(String, u64)> =
             files.iter().map(|f| (f.path.clone(), f.size)).collect();
@@ -1370,6 +1396,7 @@ fn write_mode(
                 icon_dds: prepared.icon_dds.clone(),
                 extras: &prepared.extras,
                 playgo_chunks: request.playgo_chunks,
+                playgo_layout: request.playgo_layout.as_ref(),
                 kraken_spool: request
                     .kraken
                     .then(|| spool_for(out_path, request.env_overrides)),
@@ -1458,11 +1485,12 @@ fn write_mode(
 
             progress("writing the container");
             let outer_size = outer.image.len() as u64;
-            let playgo = crate::playgo::build(
+            let playgo = crate::playgo::build_for_request(
                 content_id,
                 &plan.mount_files(),
                 cnt_offset,
                 request.playgo_chunks,
+                request.playgo_layout.as_ref(),
             )?;
             let cnt = cnt_write::write(&CntParams {
                 content_id,

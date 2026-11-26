@@ -75,6 +75,14 @@ export interface ConvertRequest {
   /** Refused when the executables' SDK was lowered. */
   remove_backport: boolean;
   full_verify: boolean;
+  check_package?: { full: boolean; passcode?: string };
+  package_metadata?: {
+    playgo_chunks?: number;
+    playgo_languages?: string;
+    sdk_major?: number;
+    plain_assets?: boolean;
+    empty_uds?: boolean;
+  };
   kraken_level?: KrakenLevel;
   ffpfsc_level?: number;
   lz4?: Lz4Mode | null;
@@ -111,7 +119,7 @@ export interface ConvertRequest {
 
 /** `samples` and `seed` are 0 for full. */
 export interface VerifyReport {
-  mode: "fast" | "full";
+  mode: "format" | "fast" | "full";
   checked_bytes: number;
   total_bytes: number;
   samples: number;

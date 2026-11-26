@@ -853,6 +853,9 @@ impl Server {
         std::thread::sleep(self.admit_pause);
         // The table (the page's job list) keeps no password.
         request.archive_password = None;
+        if let Some(check) = &mut request.check_package {
+            check.passcode = None;
+        }
         if let Ok(connect) = &self.connect {
             connect.job_started(id, &request);
         }
