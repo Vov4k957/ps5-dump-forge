@@ -2478,6 +2478,12 @@ fn checks_existing_package_read_only() {
     assert_eq!(report.verify.checked_bytes, 0);
     let report = run(check(true)).1.unwrap();
     assert!(report.verify.checked_bytes > 0);
+    assert!(
+        !report
+            .checks
+            .iter()
+            .any(|line| line.starts_with("fix15 APP:"))
+    );
     assert_eq!(std::fs::read(&pkg).unwrap(), original);
 
     let mut file = ps5upload_fpkg::PkgFile::open(&pkg).unwrap();

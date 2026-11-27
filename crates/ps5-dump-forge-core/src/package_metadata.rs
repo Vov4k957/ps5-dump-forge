@@ -211,6 +211,37 @@ fn inferred_versions(
     Ok(Some(serde_json::to_vec_pretty(&json)?))
 }
 
+/// Findings about the APP profile are separate from the integrity of the existing container.
+pub(crate) fn app_findings(tree: &mut dyn SourceTree) -> anyhow::Result<Vec<String>> {
+    let Some(eboot) = tree
+        .files()
+        .iter()
+        .find(|f| f.path.eq_ignore_ascii_case("eboot.bin"))
+        .map(|f| f.path.clone())
+    else {
+        return Ok(Vec::new());
+    };
+    let mut findings = Vec::new();
+    if !tree
+        .files()
+        .iter()
+        .any(|f| f.path == KEYSTONE && f.size == 96)
+    {
+        findings.push("fix15 APP: keystone must be 96 bytes".to_owned());
+    }
+    if let Some(expected) = trailer_sdk(tree, &eboot)?
+        && let Some(bytes) = read_metadata(tree, PARAM)?
+    {
+        let json: Value =
+            serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
+        let sdk = packed_version(json.get("sdkVersion"), "sdkVersion")?;
+        if sdk & 0xffff_0000_0000_0000 != expected {
+            findings.push(format!("fix15 SDK: {sdk:#018X} / {expected:#018X}"));
+        }
+    }
+    Ok(findings)
+}
+
 // Only a correctly bound, structurally intact UCP can be repaired.
 fn uds_ids(data: &[u8]) -> anyhow::Result<Vec<&str>> {
     ensure!(
@@ -421,7 +452,7 @@ fn prepare_uds(
             ));
             replacements.insert(path, empty_ucp(id)?);
         } else {
-            ctx.log(format!("UDS: {path}: {reason}"));
+            bail!("UDS: {path}: {reason}");
         }
     }
     Ok(())
@@ -747,6 +778,21 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_profile_reports_a_missing_or_truncated_keystone() {
+        use ps5upload_fpkg::source::FolderSource;
+        let dir = std::env::temp_dir().join(format!("forge-profile-audit-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sce_sys")).unwrap();
+        std::fs::write(dir.join("eboot.bin"), b"example").unwrap();
+        let findings = || app_findings(&mut FolderSource::open(&dir).unwrap()).unwrap();
+        assert_eq!(findings(), ["fix15 APP: keystone must be 96 bytes"]);
+        std::fs::write(dir.join(KEYSTONE), [0; 95]).unwrap();
+        assert_eq!(findings(), ["fix15 APP: keystone must be 96 bytes"]);
+        std::fs::write(dir.join(KEYSTONE), [0; 96]).unwrap();
+        assert!(findings().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sdk_uses_highest_sceversion_even_at_a_shifted_boundary() {

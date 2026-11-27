@@ -10,6 +10,7 @@ interface Props {
   jobs: Job[];
   dispatch: (action: Action) => void;
   onBuild: (path: string) => void;
+  onExtract: (path: string) => void;
   onQueue: () => void;
 }
 export function PackageVerify(props: Props) {
@@ -28,6 +29,18 @@ export function PackageVerify(props: Props) {
   const report = result && "Ok" in result ? result.Ok : null;
   const playgo = report?.checks.find(line => line.startsWith("PlayGo:"));
   const counts = playgo?.match(/^PlayGo: (\d+) chunks, (\d+) scenarios$/);
+  const checks = report?.checks ?? [];
+  const modules = checks.find(line => line.startsWith("AMPR index / emulator modules: "))?.split(": ")[1];
+  const emuFiles = [
+    ...checks.filter(line => /^ampr_(assets|zstd)\.index: present/.test(line)).map(line => line.split(":")[0]),
+    ...(modules && modules !== "absent" ? modules.split(", ") : []),
+  ];
+  const profileNotes = checks.flatMap(line => {
+    if (line === "fix15 APP: keystone must be 96 bytes") return [t.keystone];
+    if (line === "fix15 PlayGo: only chunk 0 has files") return [t.single];
+    if (line.startsWith("fix15 SDK: ")) return [t.sdkDiff + " · " + line.slice("fix15 SDK: ".length)];
+    return [];
+  });
   const failure = result && "Err" in result ? result.Err : null;
   const valid = passcode === "" || /^[\x00-\x7f]{32}$/.test(passcode);
   async function select() {
@@ -75,14 +88,23 @@ export function PackageVerify(props: Props) {
     <div aria-live="polite">
       {pending && <p className="note-line">{t.running}</p>}
       {report && <div className="fix15-result">
-        <p><Icon name="check" /> {t.passed}</p>
+        <p><Icon name="check" /> {report.verify?.mode === "full" ? t.passed : t.formatPassed}</p>
         {counts ? <dl>
           <div><dt>{t.playgoChunks}</dt><dd>{counts[1]}</dd></div>
           <div><dt>{t.playgoScenarios}</dt><dd>{counts[2]}</dd></div>
         </dl> : playgo && <p>{t.incompleteMap}</p>}
+        {modules && (emuFiles.length ? <>
+          <p>{t.emuFiles}</p><ul>{emuFiles.map(name => <li key={name}><code>{name}</code></li>)}</ul>
+        </> : <p>{t.noEmu}</p>)}
+        {profileNotes.length > 0 && <aside>
+          <strong>{t.profileNotes}</strong><ul>{profileNotes.map(note => <li key={note}>{note}</li>)}</ul>
+        </aside>}
       </div>}
       {(failure || error) && <p className="note-line warn" role="alert">{failure || error}</p>}
     </div>
-    {result && path && defaultCode && <button type="button" onClick={() => props.onBuild(report?.output || path)}>{t.rebuild}</button>}
+    {result && path && defaultCode && <div className="row wrap">
+      <button type="button" onClick={() => props.onBuild(report?.output || path)}>{t.rebuild}</button>
+      {report && <button type="button" onClick={() => props.onExtract(report.output || path)}>{t.extract}</button>}
+    </div>}
   </section>;
 }

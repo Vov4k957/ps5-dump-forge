@@ -11,6 +11,12 @@ const en = {
   quick: "Format", full: "Format and integrity", start: "Verify", rebuild: "Rebuild as FPKG",
   running: "Verification in progress", passed: "Verification passed", queue: "Open queue",
   playgoChunks: "PlayGo chunks", playgoScenarios: "Install scenarios", incompleteMap: "The source PlayGo file map is incomplete.",
+  extract: "Open files for extraction",
+  noEmu: "No AMPR / PlayGo emulator files or asset-pack indexes found.",
+  emuFiles: "Package contains these runtime files or asset-pack indexes", profileNotes: "Before rebuilding",
+  keystone: "An original 96-byte sce_sys/keystone is required to rebuild this APP.",
+  single: "Only chunk 0 contains files. The original per-file distribution cannot be recovered from this package.",
+  sdkDiff: "SDK in param.json / eboot.bin", formatPassed: "Package structure checked",
   scope: "A full check reads the package and verifies its install metadata.",
 };
 const ru: typeof en = {
@@ -24,6 +30,12 @@ const ru: typeof en = {
   quick: "Формат", full: "Формат и целостность", start: "Проверить", rebuild: "Пересобрать в FPKG",
   running: "Идёт проверка", passed: "Проверка пройдена", queue: "Открыть очередь",
   playgoChunks: "Части PlayGo", playgoScenarios: "Сценарии установки", incompleteMap: "Карта файлов PlayGo в исходном пакете неполная.",
+  extract: "Открыть для извлечения файлов",
+  noEmu: "Индексы пакетов ресурсов и файлы эмуляции AMPR / PlayGo не найдены.",
+  emuFiles: "В пакете найдены файлы эмуляции или индексы упаковки ресурсов", profileNotes: "Перед пересборкой",
+  keystone: "Для пересборки этого приложения нужен исходный файл sce_sys/keystone размером 96 байт.",
+  single: "Все файлы отнесены к части 0. Исходное распределение по частям из такого пакета восстановить нельзя.",
+  sdkDiff: "Версия SDK в param.json / eboot.bin", formatPassed: "Структура пакета проверена",
   scope: "Полная проверка читает пакет и сверяет установочные метаданные.",
 };
 export const fix15Text = () => getLang() === "ru" ? ru : en;

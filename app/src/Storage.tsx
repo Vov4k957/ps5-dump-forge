@@ -73,7 +73,8 @@ export function Storage(props: {
       </div>
       <div hidden={view !== "check"}>
         <PackageVerify switcher={switcher} jobs={props.jobs} dispatch={props.dispatch} onQueue={props.onQueue}
-          onBuild={path => props.onConvert({ path, kind: "pkg" })} />
+          onBuild={path => props.onConvert({ path, kind: "pkg" })}
+          onExtract={path => props.onEdit({ path, kind: "pkg" })} />
       </div>
       {ps5 && (
         <div hidden={view !== "packages"}>

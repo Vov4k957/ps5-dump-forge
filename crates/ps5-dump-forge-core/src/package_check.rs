@@ -120,13 +120,21 @@ pub(crate) fn run(path: &Path, check: &PackageCheck, ctx: &Ctx) -> anyhow::Resul
         let files = source.files().len() as u64;
         let mut details = asset_report(&mut source)?;
         match crate::package_metadata::original_layout(&mut source) {
-            Ok(Some(layout)) => details.push(format!(
-                "PlayGo: {} chunks, {} scenarios",
-                layout.chunk_count(),
-                layout.scenario_count()
-            )),
+            Ok(Some(layout)) => {
+                details.push(format!(
+                    "PlayGo: {} chunks, {} scenarios",
+                    layout.chunk_count(),
+                    layout.scenario_count()
+                ));
+                if !layout.has_file_assignments() {
+                    details.push("fix15 PlayGo: only chunk 0 has files".into());
+                }
+            }
             Ok(None) => details.push("PlayGo: incomplete source file map".into()),
             Err(e) => bail!("invalid PlayGo source metadata: {e:#}"),
+        }
+        if check.full {
+            details.extend(crate::package_metadata::app_findings(&mut source)?);
         }
         (files, details)
     };
@@ -152,17 +160,20 @@ pub(crate) fn run(path: &Path, check: &PackageCheck, ctx: &Ctx) -> anyhow::Resul
             Some(ctx.cancel),
             &mut progress,
         )?;
-        let mut failures = 0;
+        let mut failures = Vec::new();
         for entry in report.checks {
             let mark = if entry.ok { "OK" } else { "FAIL" };
             let line = format!("{mark} {} {}", entry.name, entry.detail);
             ctx.log(&line);
             if !entry.ok {
-                failures += 1;
+                failures.push(line);
             }
         }
-        if failures != 0 {
-            bail!("{failures} package integrity check(s) failed. See the job log");
+        if let Some(first) = failures.first() {
+            bail!(
+                "{first} ({} failed checks; see the job log)",
+                failures.len()
+            );
         }
         checks.push(format!(
             "package digests and install metadata checked: {}",
