@@ -206,6 +206,12 @@ jobs:
           ver=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           scripts/make-payloads-json.sh "dist/ps5-dump-forge-$ver-ps5.elf" "$RUNNER_TEMP/payloads.json"
       - run: ps5/test-entry.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-ps5-fix15
+          path: dist/*.elf
+          if-no-files-found: error
+          retention-days: 7
 
   fuzz:
     # Every reader of untrusted images, 60 s each from the seed corpora.
