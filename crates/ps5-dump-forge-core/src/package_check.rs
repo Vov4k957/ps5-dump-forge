@@ -171,7 +171,7 @@ pub(crate) fn run(path: &Path, check: &PackageCheck, ctx: &Ctx) -> anyhow::Resul
         }
         if let Some(first) = failures.first() {
             bail!(
-                "{first} ({} failed checks; see the job log)",
+                "{first} ({} package integrity check(s) failed; see the job log)",
                 failures.len()
             );
         }
