@@ -6,7 +6,7 @@
 //! changed outer blocks, each placed by its SHA3 in `imagedigs`; any other block is the base game's
 //! ([`crate::IN_BASE`]).
 // ponytail: blocks placed by digest, so every open reads and hashes the whole patch once,
-// uncancellable (472 MB: 0.2 s here; a 30 GB one takes minutes over USB); decoding the zip's
+// (a large one can take minutes over USB); decoding the zip's
 // relocation tables would place them without reading them
 
 use std::collections::{HashMap, HashSet};
@@ -73,6 +73,22 @@ pub(crate) fn container_at(pkg: &mut Pkg) -> Result<u64> {
 
 impl View {
     pub fn open(file: Box<dyn ReadSeek>, len: u64) -> Result<(Self, Facts)> {
+        Self::open_checked(file, len, None)
+    }
+
+    pub(crate) fn open_checked(
+        file: Box<dyn ReadSeek>,
+        len: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(Self, Facts)> {
+        let check = || {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                Err(ps5upload_fpkg::Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
         let mut pkg = Pkg::new(file, len);
         let mut head = vec![0u8; BLOCK as usize];
         if len < BLOCK {
@@ -149,6 +165,7 @@ impl View {
         let offsets: Vec<u64> = data.step_by(BLOCK as usize).collect();
         let mut stored: HashMap<[u8; 32], u64> = HashMap::new();
         for batch in offsets.chunks(HASH_BATCH) {
+            check()?;
             let mut raw = Vec::with_capacity(batch.len());
             for &off in batch {
                 let mut b = vec![0u8; BLOCK as usize];
@@ -161,6 +178,7 @@ impl View {
         let mut chunk = vec![0u8; DIGEST_CHUNK];
         let mut index = 0u64;
         while index < outer_blocks {
+            check()?;
             let n = ((outer_blocks - index) * 32).min(DIGEST_CHUNK as u64) as usize;
             pkg.read_at(digests.0 + index * 32, &mut chunk[..n])?;
             for d in chunk[..n].as_chunks::<32>().0 {

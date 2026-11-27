@@ -63,6 +63,13 @@ fn a_patch_lists_only_the_files_it_carries_whole() {
     std::fs::write(&path, patch_of(&pkg, &[omit])).unwrap();
     let cancel = std::sync::atomic::AtomicBool::new(false);
     ps5_dump_forge_fpkg::match_companion(&path, &built.path, &cancel).unwrap();
+    ps5_dump_forge_fpkg::verify_patch_blocks(&path, &cancel).unwrap();
+    let damaged = path.with_extension("damaged.pkg");
+    let mut corrupted = std::fs::read(&path).unwrap();
+    corrupted[2 * B + 78] ^= 1;
+    std::fs::write(&damaged, corrupted).unwrap();
+    ps5_dump_forge_fpkg::match_companion(&damaged, &built.path, &cancel).unwrap();
+    assert!(ps5_dump_forge_fpkg::verify_patch_blocks(&damaged, &cancel).is_err());
     let unrelated = path.with_extension("unrelated.pkg");
     let mut other = pkg.clone();
     // Even a package with the same content id can describe a different image.

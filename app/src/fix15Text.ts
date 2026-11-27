@@ -10,6 +10,7 @@ const en = {
   verify: "Verify PKG", select: "Choose a .pkg", passcode: "Package passcode", optional: "Enter a passcode", passwordHint: "Leave empty for the default passcode or enter 32 ASCII characters.",
   quick: "Format", full: "Format and integrity", start: "Verify", rebuild: "Rebuild as FPKG",
   running: "Verification in progress", passed: "Verification passed", queue: "Open queue",
+  playgoChunks: "PlayGo chunks", playgoScenarios: "Install scenarios", incompleteMap: "The source PlayGo file map is incomplete.",
   scope: "A full check reads the package and verifies its install metadata.",
 };
 const ru: typeof en = {
@@ -22,6 +23,7 @@ const ru: typeof en = {
   verify: "Проверка PKG", select: "Выбрать .pkg", passcode: "Код пакета", optional: "Указать код пакета", passwordHint: "Можно оставить пустым или ввести 32 символа ASCII.",
   quick: "Формат", full: "Формат и целостность", start: "Проверить", rebuild: "Пересобрать в FPKG",
   running: "Идёт проверка", passed: "Проверка пройдена", queue: "Открыть очередь",
+  playgoChunks: "Части PlayGo", playgoScenarios: "Сценарии установки", incompleteMap: "Карта файлов PlayGo в исходном пакете неполная.",
   scope: "Полная проверка читает пакет и сверяет установочные метаданные.",
 };
 export const fix15Text = () => getLang() === "ru" ? ru : en;

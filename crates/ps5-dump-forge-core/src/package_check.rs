@@ -86,19 +86,23 @@ pub(crate) fn run(path: &Path, check: &PackageCheck, ctx: &Ctx) -> anyhow::Resul
     let mut bytes = local_package(path)?;
     let companion = remastered_path(path);
     let selected = SourceStamp::take(path, Kind::Pkg)?;
-    let verified = if ps5_dump_forge_fpkg::is_patch(path) {
+    let (verified, stamp) = if ps5_dump_forge_fpkg::is_patch(path) {
         bytes = local_package(&companion)
             .context("a compact patch requires its matching .pkg.remastered.pkg for this check")?;
+        let stamp = SourceStamp::take(&companion, Kind::Pkg)?;
         ps5_dump_forge_fpkg::match_companion(path, &companion, ctx.cancel)?;
+        if check.full {
+            ps5_dump_forge_fpkg::verify_patch_blocks(path, ctx.cancel)?;
+            ctx.log("verified the compact patch's stored blocks");
+        }
         ctx.log(format!(
             "checking the remastered companion: {}",
             companion.display()
         ));
-        companion.as_path()
+        (companion.as_path(), Some(stamp))
     } else {
-        path
+        (path, None)
     };
-    let stamp = SourceStamp::take(verified, Kind::Pkg)?;
     #[cfg(target_os = "freebsd")]
     ctx.watch(verified);
     let passcode = check
@@ -166,7 +170,9 @@ pub(crate) fn run(path: &Path, check: &PackageCheck, ctx: &Ctx) -> anyhow::Resul
         ));
     }
     ctx.check()?;
-    stamp.check()?;
+    if let Some(stamp) = stamp {
+        stamp.check()?;
+    }
     selected.check()?;
     ctx.progress("verify", 1, 1);
     Ok(JobReport {

@@ -127,6 +127,7 @@ export function Files(props: {
     return lookupError ? (
       <section className="card explorer files storage-card bare" aria-label={t.title}>
         <div className="storage-head">
+          {props.switcher}
           <div className="storage-actions">
             <button
               type="button"
@@ -155,6 +156,7 @@ export function Files(props: {
     shown === null &&
     (loaded ? (
       <section className={`card storage-card bare${bar ? " dev-window" : ""}`} aria-label={t.title}>
+        {props.switcher && <div className="storage-head">{props.switcher}</div>}
         <div className="empty library-empty">
           <span className="empty-icon">
             <Icon name="link" />
@@ -173,6 +175,7 @@ export function Files(props: {
       </section>
     ) : (
       <section className="card storage-card bare" aria-label={t.title}>
+        {props.switcher && <div className="storage-head">{props.switcher}</div>}
         <div className="library-busy" role="status" aria-live="polite">
           <span className="spinner" aria-hidden="true" />
           <span>

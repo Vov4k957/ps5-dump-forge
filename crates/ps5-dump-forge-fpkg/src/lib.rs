@@ -91,6 +91,14 @@ fn container_paths() -> impl Iterator<Item = (u32, &'static str)> {
     .chain(PROTECTED.iter().map(|(id, path, _, _)| (*id, *path)))
 }
 
+/// Validate all blocks stored in the compact patch against its image digest table.
+pub fn verify_patch_blocks(path: &Path, cancel: &std::sync::atomic::AtomicBool) -> Result<()> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    lih::View::open_checked(Box::new(file), len, Some(cancel))?;
+    Ok(())
+}
+
 /// Match the compact patch's embedded FIH and CNT to the complete image before verifying it.
 pub fn match_companion(
     path: &Path,

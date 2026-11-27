@@ -58,3 +58,9 @@
 .fix15-wide { grid-column: 1 / -1; }
 .fix15-modes { display: flex; flex-wrap: wrap; gap: .4rem 1.25rem; margin: .65rem 0; padding: .55rem .8rem; min-width: 0; }
 .fix15-modes label { display: inline-flex; align-items: center; gap: .25rem; min-height: 2rem; cursor: pointer; }
+
+.fix15-result { margin-block: 1rem; }
+.fix15-result > p:first-child { display: flex; align-items: center; gap: .5rem; font-weight: 600; }
+.fix15-result dl { display: flex; flex-wrap: wrap; gap: .7rem 1.7rem; margin-block: .6rem; }
+.fix15-result dt { font-size: .85em; color: var(--muted); }
+.fix15-result dd { margin: .2rem 0 0; font-variant-numeric: tabular-nums; }

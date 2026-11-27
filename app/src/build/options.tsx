@@ -50,6 +50,9 @@ export const optionsStep = defineStep<OptionsState>({
   id: "options",
   title: () => msg().build.options,
   initial: { fullVerify: false, deleteSource: false, restoreMetadata: false },
+  onSource: (ctx, state) => ctx.sourceIsImage && ctx.source?.toLowerCase().endsWith(".pkg")
+    ? { ...state, fullVerify: true, deleteSource: false }
+    : state,
   available: (c) => c.ins !== null,
   Body({ ctx, state, set }) {
     const t = useMessages().target;

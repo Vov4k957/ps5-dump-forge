@@ -26,6 +26,8 @@ export function PackageVerify(props: Props) {
   const pending = busy || !!job && !job.result;
   const result = job?.result;
   const report = result && "Ok" in result ? result.Ok : null;
+  const playgo = report?.checks.find(line => line.startsWith("PlayGo:"));
+  const counts = playgo?.match(/^PlayGo: (\d+) chunks, (\d+) scenarios$/);
   const failure = result && "Err" in result ? result.Err : null;
   const valid = passcode === "" || /^[\x00-\x7f]{32}$/.test(passcode);
   async function select() {
@@ -52,8 +54,8 @@ export function PackageVerify(props: Props) {
     } catch (e) { setError(errorText(e)); }
     finally { setBusy(false); submitting.current = false; }
   }
-  return <section className="card">
-    <div className="card-head">{props.switcher}</div>
+  return <section className="card storage-card">
+    <div className="storage-head">{props.switcher}</div>
     <p className="note-line">{t.scope}</p>
     <div className="field"><button type="button" onClick={() => void select()} disabled={pending}>
       <Icon name="folder" /> {t.select}</button>{path && <PathLine path={path} />}</div>
@@ -72,8 +74,13 @@ export function PackageVerify(props: Props) {
     </div>
     <div aria-live="polite">
       {pending && <p className="note-line">{t.running}</p>}
-      {report && <p className="note-line">{t.passed}</p>}
-      {report?.checks.filter(line => line.startsWith("PlayGo")).map(line => <p key={line}>{line}</p>)}
+      {report && <div className="fix15-result">
+        <p><Icon name="check" /> {t.passed}</p>
+        {counts ? <dl>
+          <div><dt>{t.playgoChunks}</dt><dd>{counts[1]}</dd></div>
+          <div><dt>{t.playgoScenarios}</dt><dd>{counts[2]}</dd></div>
+        </dl> : playgo && <p>{t.incompleteMap}</p>}
+      </div>}
       {(failure || error) && <p className="note-line warn" role="alert">{failure || error}</p>}
     </div>
     {result && path && defaultCode && <button type="button" onClick={() => props.onBuild(report?.output || path)}>{t.rebuild}</button>}
